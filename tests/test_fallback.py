@@ -88,7 +88,6 @@ class MainRoutingTests(unittest.TestCase):
         )
         with ExitStack() as stack:
             stack.enter_context(patch.object(main, 'build_ocr', return_value=(None, 'mock')))
-            stack.enter_context(patch.object(main, 'detect_doc_profile', return_value={'language': 'zh', 'script': 'simplified'}))
             stack.enter_context(patch.object(main, 'build_page_map', return_value=(root / 'page_map.json', 4, 3)))
             stack.enter_context(patch.object(main, 'scan_toc_candidate_pages', return_value=candidates))
             client = stack.enter_context(patch.object(main, 'chat_with_images', side_effect=replies))
@@ -132,7 +131,7 @@ class MainRoutingTests(unittest.TestCase):
         source = root / "source.pdf"
         output = root / "output.pdf"
         with main.fitz.open() as doc:
-            for _ in range(12):
+            for _ in range(18):
                 doc.new_page(width=72, height=72)
             doc.save(source)
         app = Mock()
@@ -151,12 +150,11 @@ class MainRoutingTests(unittest.TestCase):
         ]
         with ExitStack() as stack:
             stack.enter_context(patch.object(main, 'build_ocr', return_value=(None, 'mock')))
-            stack.enter_context(patch.object(main, 'detect_doc_profile', return_value={'language': 'zh', 'script': 'simplified'}))
             stack.enter_context(patch.object(main, 'build_page_map', return_value=(root / 'page_map.json', 8, 7)))
             stack.enter_context(patch.object(main, 'scan_toc_candidate_pages', return_value=[]))
             stack.enter_context(patch.object(main, 'chat_with_images', side_effect=replies))
             stack.enter_context(patch.object(main, 'apply_toc', side_effect=lambda **kw: shutil.copyfile(kw['pdf_path'], kw['output_pdf'])))
-            main.App._process_pdf(app, source, output, root, 12, 0)
+            main.App._process_pdf(app, source, output, root, 18, 0)
         app._recognize_toc_images.assert_called_once()
         passed_imgs = app._recognize_toc_images.call_args.args[0]
         self.assertEqual([p.name for p in passed_imgs], ["toc_0002.png", "toc_0003.png", "toc_0004.png", "toc_0005.png"])

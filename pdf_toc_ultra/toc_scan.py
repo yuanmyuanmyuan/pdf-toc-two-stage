@@ -24,8 +24,12 @@ MIN_TOC_EDGE_PAGE_NOS = 6
 CHAPTER_SIGNAL_PATTERNS = [
     re.compile(r"第\s*[0-9零〇一二两三四五六七八九十百千两]+\s*[章篇部卷]"),
     re.compile(r"\b(?:CHAPTER|PART)\s+(?:\d+|[IVXLCDM]+|ONE|TWO|THREE|FOUR|FIVE)\b", re.I),
+    re.compile(r"\b(?:CHAPITRE|KAPITEL|CAP[IÍ]TULO)\s+(?:\d+|[IVXLCDM]+)\b", re.I),
 ]
-EXPLICIT_TOC_TITLE_RE = re.compile(r"(?:目\s*[录錄彔]|CONTENTS)", re.I)
+EXPLICIT_TOC_TITLE_RE = re.compile(
+    r"(?:目\s*[录錄彔]|目次|CONTENTS|TABLE\s+DES\s+MATI[EÈ]RES|INHALTSVERZEICHNIS|\bINHALT\b|\b[IÍ]NDICE\b)",
+    re.I,
+)
 
 
 def find_toc_keyword_matches(text: str) -> list[tuple[str, str]]:
@@ -34,8 +38,8 @@ def find_toc_keyword_matches(text: str) -> list[tuple[str, str]]:
         return hits
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     for ln in lines:
-        m_en = re.search(r"\bCONTENTS\b", ln, flags=re.I) or re.search(r"TABLE\s+OF\s+CONTENTS", ln, flags=re.I)
-        if m_en:
+        m_en = EXPLICIT_TOC_TITLE_RE.search(ln)
+        if m_en and not re.search(r"目\s*[录錄彔]", m_en.group(0)):
             hits.append((ln, m_en.group(0)))
             continue
         for m in MU_VARIANTS:

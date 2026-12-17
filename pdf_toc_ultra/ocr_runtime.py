@@ -24,21 +24,32 @@ _OCR_CACHE_LOCK = threading.Lock()
 
 
 def _build_ocr_with_device(lang: str, ocr_version: str, device: str) -> PaddleOCR:
+    extra_kwargs: dict[str, str] = {}
+    resolved_version = ocr_version
+    if ocr_version == "PP-OCRv5_mobile":
+        resolved_version = "PP-OCRv5"
+        extra_kwargs["text_detection_model_name"] = "PP-OCRv5_mobile_det"
+        extra_kwargs["text_recognition_model_name"] = "PP-OCRv5_mobile_rec"
+    elif ocr_version == "PP-OCRv5_server":
+        resolved_version = "PP-OCRv5"
+        extra_kwargs["text_detection_model_name"] = "PP-OCRv5_server_det"
+        extra_kwargs["text_recognition_model_name"] = "PP-OCRv5_server_rec"
     try:
         ocr = PaddleOCR(
             use_doc_orientation_classify=False,
             use_doc_unwarping=False,
             use_textline_orientation=False,
             lang=lang,
-            ocr_version=ocr_version,
+            ocr_version=resolved_version,
             device=device,
             enable_mkldnn=False,
+            **extra_kwargs,
         )
     except TypeError:
         ocr = PaddleOCR(
             use_angle_cls=True,
             lang=lang,
-            ocr_version=ocr_version,
+            ocr_version=resolved_version,
             show_log=False,
             device=device,
             enable_mkldnn=False,
