@@ -96,6 +96,47 @@ def _box_bounds(box: Any) -> tuple[float, float, float, float] | None:
     return None
 
 
+def _parse_ocr_single_result(first: Any, width: float, height: float) -> tuple[str, int, dict[str, int]]:
+    if not first:
+        return "", 0, {"right": 0, "bottom": 0}
+    entries: list[tuple[str, Any]] = []
+    if isinstance(first, dict):
+        texts = first.get("rec_texts") or []
+        boxes = first.get("rec_boxes")
+        if boxes is None:
+            boxes = first.get("rec_polys") or []
+        for i, t in enumerate(texts):
+            s = str(t).strip()
+            if s:
+                entries.append((s, boxes[i] if i < len(boxes) else None))
+    else:
+        blocks = first if isinstance(first, list) else [first]
+        for item in blocks:
+            if item and len(item) >= 2 and item[1]:
+                s = str(item[1][0]).strip()
+                if s:
+                    entries.append((s, item[0]))
+
+    lines: list[str] = []
+    right_nos: set[int] = set()
+    bottom_nos: set[int] = set()
+    for text, box in entries:
+        lines.append(text)
+        bounds = _box_bounds(box)
+        if bounds is None:
+            continue
+        x0, y0, x1, y1 = bounds
+        x_right_norm = x1 / width
+        y_mid_norm = ((y0 + y1) * 0.5) / height
+        if x_right_norm >= 0.68 and 0.03 <= y_mid_norm <= 0.97:
+            right_nos.update(page_no_values(text))
+        if y_mid_norm >= 0.70:
+            bottom_nos.update(page_no_values(text))
+
+    all_nos = right_nos | bottom_nos
+    return "\n".join(lines), len(all_nos), {"right": len(right_nos), "bottom": len(bottom_nos)}
+
+
 def _ocr_page_single_pass(page: fitz.Page, ocr, scale: float) -> tuple[str, int, dict[str, int]]:
     """Use embedded text/words when available; otherwise run full-page OCR once and derive edge page numbers."""
     embedded_text = (page.get_text("text") or "").strip()
@@ -135,44 +176,7 @@ def _ocr_page_single_pass(page: fitz.Page, ocr, scale: float) -> tuple[str, int,
 
     if not result:
         return "", 0, {"right": 0, "bottom": 0}
-
-    first = result[0]
-    entries: list[tuple[str, Any]] = []
-    if isinstance(first, dict):
-        texts = first.get("rec_texts") or []
-        boxes = first.get("rec_boxes")
-        if boxes is None:
-            boxes = first.get("rec_polys") or []
-        for i, t in enumerate(texts):
-            s = str(t).strip()
-            if s:
-                entries.append((s, boxes[i] if i < len(boxes) else None))
-    else:
-        blocks = first if isinstance(first, list) else result
-        for item in blocks:
-            if item and len(item) >= 2 and item[1]:
-                s = str(item[1][0]).strip()
-                if s:
-                    entries.append((s, item[0]))
-
-    lines: list[str] = []
-    right_nos: set[int] = set()
-    bottom_nos: set[int] = set()
-    for text, box in entries:
-        lines.append(text)
-        bounds = _box_bounds(box)
-        if bounds is None:
-            continue
-        x0, y0, x1, y1 = bounds
-        x_right_norm = x1 / width
-        y_mid_norm = ((y0 + y1) * 0.5) / height
-        if x_right_norm >= 0.68 and 0.03 <= y_mid_norm <= 0.97:
-            right_nos.update(page_no_values(text))
-        if y_mid_norm >= 0.70:
-            bottom_nos.update(page_no_values(text))
-
-    all_nos = right_nos | bottom_nos
-    return "\n".join(lines), len(all_nos), {"right": len(right_nos), "bottom": len(bottom_nos)}
+    return _parse_ocr_single_result(result[0], width, height)
 
 
 def is_toc_start_signal(
@@ -254,6 +258,7 @@ def scan_toc_candidate_pages(
     profile: dict[str, str] | None = None,
     logger: Callable[[str], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    front_page_texts: dict[int, str] | None = None,
 ) -> list[dict[str, object]]:
     """检查从第 1 页到 search_end_idx 的所有页，返回全部目录规则命中页。"""
     del profile
@@ -262,33 +267,79 @@ def scan_toc_candidate_pages(
         if logger:
             logger(msg)
 
+    def _record(idx: int, end_idx: int, ocr_text: str, edge_page_no_count: int, edge_counts: dict[str, int]) -> None:
+        if front_page_texts is not None:
+            front_page_texts[idx + 1] = ocr_text
+        matches = find_toc_keyword_matches(ocr_text)
+        matched_block = matches[0][1] if matches else ""
+        hit = bool(matched_block and edge_page_no_count >= MIN_TOC_EDGE_PAGE_NOS)
+        reason = f"keyword={matched_block};edge_page_nos={edge_page_no_count}" if hit else ""
+        log(
+            f"[TOC_CANDIDATE_SCAN] page={idx + 1}/{end_idx + 1} "
+            f"edge_page_no_count={edge_page_no_count} edge_counts={edge_counts} "
+            f"keyword_and_number_hit={hit} reason={reason}"
+        )
+        if hit:
+            candidates.append({
+                "page_index": idx,
+                "physical_page": idx + 1,
+                "reason": reason,
+                "matched_block": matched_block,
+                "edge_page_no_count": edge_page_no_count,
+                "edge_counts": edge_counts,
+            })
+
     candidates: list[dict[str, object]] = []
     doc = fitz.open(pdf_path)
     try:
         end_idx = min(doc.page_count - 1, max(0, search_end_idx))
+        can_batch = ocr is not None and callable(getattr(ocr, "predict", None))
+        ocr_scale = max(1.5, scale * 1.1)
+        batch_indices: list[int] = []
+        batch_arrs: list[np.ndarray] = []
+        batch_dims: list[tuple[float, float]] = []
+
+        def _flush_batch() -> None:
+            nonlocal batch_indices, batch_arrs, batch_dims
+            if not batch_arrs:
+                return
+            try:
+                results = list(ocr.predict(batch_arrs))
+                if len(results) != len(batch_indices):
+                    raise ValueError("batch result length mismatch")
+                for b_idx, res, (w, h) in zip(batch_indices, results, batch_dims):
+                    ocr_text, edge_cnt, edge_counts = _parse_ocr_single_result(res, w, h)
+                    _record(b_idx, end_idx, ocr_text, edge_cnt, edge_counts)
+            except Exception:
+                for b_idx in batch_indices:
+                    page = doc.load_page(b_idx)
+                    ocr_text, edge_cnt, edge_counts = _ocr_page_single_pass(page, ocr=ocr, scale=scale)
+                    _record(b_idx, end_idx, ocr_text, edge_cnt, edge_counts)
+            finally:
+                batch_indices = []
+                batch_arrs = []
+                batch_dims = []
+
         for idx in range(0, end_idx + 1):
             if should_stop and should_stop():
                 raise RuntimeError("用户已请求停止")
             page = doc.load_page(idx)
-            hit, reason, matched_block, edge_page_no_count, edge_counts = is_toc_start_signal(
-                page,
-                ocr=ocr,
-                scale=scale,
-            )
-            log(
-                f"[TOC_CANDIDATE_SCAN] page={idx + 1}/{end_idx + 1} "
-                f"edge_page_no_count={edge_page_no_count} edge_counts={edge_counts} "
-                f"keyword_and_number_hit={hit} reason={reason}"
-            )
-            if hit:
-                candidates.append({
-                    "page_index": idx,
-                    "physical_page": idx + 1,
-                    "reason": reason,
-                    "matched_block": matched_block,
-                    "edge_page_no_count": edge_page_no_count,
-                    "edge_counts": edge_counts,
-                })
+            embedded_text = (page.get_text("text") or "").strip()
+            if len(embedded_text) >= 40 or not can_batch:
+                _flush_batch()
+                ocr_text, edge_cnt, edge_counts = _ocr_page_single_pass(page, ocr=ocr, scale=scale)
+                _record(idx, end_idx, ocr_text, edge_cnt, edge_counts)
+                continue
+            pix = page.get_pixmap(matrix=fitz.Matrix(ocr_scale, ocr_scale), alpha=False)
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n).copy()
+            if pix.n == 1:
+                arr = np.repeat(arr, 3, axis=2)
+            batch_indices.append(idx)
+            batch_arrs.append(arr)
+            batch_dims.append((max(1.0, float(pix.width)), max(1.0, float(pix.height))))
+            if len(batch_arrs) >= 8:
+                _flush_batch()
+        _flush_batch()
     finally:
         doc.close()
     log(f"[TOC_CANDIDATE_SCAN] candidates={[c['physical_page'] for c in candidates]}")

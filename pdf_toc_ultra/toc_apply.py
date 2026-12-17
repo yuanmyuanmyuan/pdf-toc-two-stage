@@ -152,12 +152,39 @@ _FRONT_MATTER_TITLE_RE = re.compile(
 )
 
 
+def _find_front_matter_physical_page(
+    title: str,
+    front_page_texts: dict[int, str] | None,
+    body_start_phys: int,
+    toc_physical_pages: set[int] | None,
+) -> int | None:
+    if not front_page_texts:
+        return None
+    norm_title = re.sub(r"\s+", "", title).lower()
+    if len(norm_title) < 2:
+        return None
+    skip_pages = toc_physical_pages or set()
+    for phys in sorted(front_page_texts):
+        if phys >= body_start_phys or phys in skip_pages:
+            continue
+        top_lines = [
+            re.sub(r"\s+", "", ln).lower()
+            for ln in front_page_texts[phys].splitlines()[:5]
+            if ln.strip()
+        ]
+        if any(norm_title in ln or ln == norm_title for ln in top_lines):
+            return phys
+    return None
+
+
 def apply_toc(
     pdf_path: Path,
     toc_items: list[tuple[int, str, int]],
     output_pdf: Path,
     offset: int,
     page_map_path: Path | None = None,
+    front_page_texts: dict[int, str] | None = None,
+    toc_physical_pages: set[int] | None = None,
 ) -> None:
     page_map = load_page_map(page_map_path) if page_map_path and page_map_path.exists() else None
     body_start_phys = (
@@ -200,10 +227,17 @@ def apply_toc(
                 and first_body_phys is not None
                 and idx < first_body_idx
                 and _FRONT_MATTER_TITLE_RE.search(title.strip())
-                and physical_page >= first_body_phys
-                and body_start_phys > 1
             ):
-                physical_page = min(body_start_phys - 1, max(1, int(printed_page)))
+                matched_front_phys = _find_front_matter_physical_page(
+                    title=title,
+                    front_page_texts=front_page_texts,
+                    body_start_phys=body_start_phys,
+                    toc_physical_pages=toc_physical_pages,
+                )
+                if matched_front_phys is not None:
+                    physical_page = matched_front_phys
+                elif physical_page >= first_body_phys and body_start_phys > 1:
+                    physical_page = min(body_start_phys - 1, max(1, int(printed_page)))
             if not (1 <= physical_page <= max_pages):
                 continue
             toc_for_pdf.append([safe_level, title, physical_page])
@@ -213,3 +247,66 @@ def apply_toc(
         doc.save(output_pdf)
     finally:
         doc.close()
+
+
+def spot_check_chapters(
+    pdf_path: Path,
+    toc_items: list[tuple[int, str, int]],
+    *,
+    offset: int = 0,
+    page_map_path: Path | None = None,
+    ocr: Any = None,
+    scale: float = 1.3,
+    max_checks: int = 3,
+) -> tuple[int, int]:
+    """Verify up to `max_checks` top-level chapter headings on their target physical pages."""
+    page_map = load_page_map(page_map_path) if page_map_path and page_map_path.exists() else None
+    chapters = [
+        (title, printed_page)
+        for level, title, printed_page in toc_items
+        if int(level) == 1 and re.search(r"第\s*\d+\s*章|Chapter\s+\d+", title, re.I)
+    ]
+    if not chapters:
+        return 0, 0
+    if len(chapters) <= max_checks:
+        sampled = chapters
+    else:
+        sampled = [chapters[0], chapters[len(chapters) // 2], chapters[-1]]
+
+    import numpy as np
+
+    matched = 0
+    checked = 0
+    doc = fitz.open(pdf_path)
+    try:
+        for title, printed_page in sampled:
+            phys = resolve_printed_page(page_map, int(printed_page)) if page_map else None
+            if phys is None:
+                phys = int(printed_page) + int(offset)
+            if not (1 <= phys <= doc.page_count):
+                continue
+            checked += 1
+            page = doc.load_page(phys - 1)
+            top_rect = fitz.Rect(0, 0, page.rect.width, page.rect.height * 0.40)
+            text = (page.get_text("text", clip=top_rect) or "").strip()
+            if len(text) < 10 and ocr is not None:
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=top_rect, alpha=False)
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+                if pix.n == 1:
+                    arr = np.repeat(arr, 3, axis=2)
+                try:
+                    res = ocr.ocr(arr, cls=False)
+                except TypeError:
+                    res = ocr.ocr(arr)
+                if res and isinstance(res[0], dict):
+                    text = " ".join(str(t) for t in (res[0].get("rec_texts") or []))
+            norm_page = re.sub(r"\s+", "", text).lower()
+            m_num = re.search(r"(?:第\s*(\d+)\s*章|Chapter\s*(\d+))", title, re.I)
+            ch_num = (m_num.group(1) or m_num.group(2)) if m_num else ""
+            tail = re.sub(r"^(?:第\s*\d+\s*章|Chapter\s*\d+)\s*", "", title, flags=re.I).strip()
+            tail_key = re.sub(r"[^\w\u4e00-\u9fff]", "", tail)[:4].lower()
+            if (ch_num and f"第{ch_num}章" in norm_page) or (tail_key and tail_key in norm_page):
+                matched += 1
+    finally:
+        doc.close()
+    return matched, checked

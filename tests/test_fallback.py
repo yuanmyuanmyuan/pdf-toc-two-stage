@@ -157,7 +157,7 @@ class MainRoutingTests(unittest.TestCase):
             main.App._process_pdf(app, source, output, root, 18, 0)
         app._recognize_toc_images.assert_called_once()
         passed_imgs = app._recognize_toc_images.call_args.args[0]
-        self.assertEqual([p.name for p in passed_imgs], ["toc_0002.png", "toc_0003.png", "toc_0004.png", "toc_0005.png"])
+        self.assertEqual([p.name for p in passed_imgs], ["toc_0002.jpg", "toc_0003.jpg", "toc_0004.jpg", "toc_0005.jpg"])
         report = json.loads((root / 'toc_fallback.json').read_text(encoding='utf-8'))
         self.assertEqual(report['状态'], '两阶段补全完成')
 

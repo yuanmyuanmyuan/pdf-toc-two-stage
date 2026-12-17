@@ -9,8 +9,14 @@ from pathlib import Path
 from typing import Any
 
 import requests
+from requests.adapters import HTTPAdapter
 
 _TRACE_WRITE_LOCK = threading.Lock()
+_GLOBAL_API_SEMAPHORE = threading.BoundedSemaphore(32)
+_HTTP_SESSION = requests.Session()
+_HTTP_ADAPTER = HTTPAdapter(pool_connections=36, pool_maxsize=36)
+_HTTP_SESSION.mount("https://", _HTTP_ADAPTER)
+_HTTP_SESSION.mount("http://", _HTTP_ADAPTER)
 
 PAGE_BLOCK_START = "<PAGE_CHECK_START>"
 PAGE_BLOCK_END = "<PAGE_CHECK_END>"
@@ -97,13 +103,13 @@ Requirements:
 """
 
 
-def image_to_data_url(path: Path, *, jpeg_quality: int = 85) -> str:
-    """Encode image as high-quality JPEG data URL (smaller upload) with PNG fallback."""
+def image_to_data_url(path: Path, *, jpeg_quality: int = 85, max_side: int = 1680) -> str:
+    """Encode image as high-quality JPEG data URL (capped at max_side px) with PNG fallback."""
     suffix = path.suffix.lower()
-    if suffix in (".jpg", ".jpeg"):
+    if suffix in (".jpg", ".jpeg") and max_side <= 0:
         data = base64.b64encode(path.read_bytes()).decode("ascii")
         return f"data:image/jpeg;base64,{data}"
-    if suffix == ".png":
+    if suffix in (".png", ".jpg", ".jpeg"):
         try:
             try:
                 import pymupdf as fitz
@@ -112,6 +118,23 @@ def image_to_data_url(path: Path, *, jpeg_quality: int = 85) -> str:
             pix = fitz.Pixmap(str(path))
             if pix.n > 3:
                 pix = fitz.Pixmap(fitz.csRGB, pix)
+            longest = max(pix.width, pix.height)
+            if max_side > 0 and longest > max_side:
+                from io import BytesIO
+                from PIL import Image
+
+                scale = max_side / float(longest)
+                new_w = max(1, int(round(pix.width * scale)))
+                new_h = max(1, int(round(pix.height * scale)))
+                img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+                data = base64.b64encode(buf.getvalue()).decode("ascii")
+                return f"data:image/jpeg;base64,{data}"
+            if suffix in (".jpg", ".jpeg"):
+                data = base64.b64encode(path.read_bytes()).decode("ascii")
+                return f"data:image/jpeg;base64,{data}"
             jpg_bytes = pix.tobytes("jpeg", jpg_quality=jpeg_quality)
             if jpg_bytes and len(jpg_bytes) < path.stat().st_size:
                 data = base64.b64encode(jpg_bytes).decode("ascii")
@@ -119,7 +142,8 @@ def image_to_data_url(path: Path, *, jpeg_quality: int = 85) -> str:
         except Exception:
             pass
     data = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:image/png;base64,{data}"
+    mime = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
+    return f"data:{mime};base64,{data}"
 
 
 def chat_with_images(
@@ -130,6 +154,7 @@ def chat_with_images(
     image_paths: list[Path],
     timeout_sec: int = 900,
     enable_thinking: bool | None = None,
+    use_global_semaphore: bool = True,
 ) -> str:
     url = f"{api_base.rstrip('/')}/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -143,7 +168,11 @@ def chat_with_images(
             payload["thinking"] = {"type": "enabled" if enable_thinking else "disabled"}
         elif "dashscope" in base_lower:
             payload["enable_thinking"] = enable_thinking
-    resp = requests.post(url, headers=headers, data=json.dumps(payload), timeout=(60, timeout_sec))
+    if use_global_semaphore:
+        with _GLOBAL_API_SEMAPHORE:
+            resp = _HTTP_SESSION.post(url, headers=headers, data=json.dumps(payload), timeout=(60, timeout_sec))
+    else:
+        resp = _HTTP_SESSION.post(url, headers=headers, data=json.dumps(payload), timeout=(60, timeout_sec))
     if resp.status_code >= 400:
         raise RuntimeError(f"LLM request failed: {resp.status_code} {resp.reason}; body={resp.text[:2000]}")
     data = resp.json()

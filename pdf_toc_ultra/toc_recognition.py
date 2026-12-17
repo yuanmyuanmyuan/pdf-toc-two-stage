@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import time
 
+from PIL import Image
+
 
 PAGE_BLOCK_START = "<TOC_PAGE>"
 PAGE_BLOCK_END = "</TOC_PAGE>"
@@ -516,40 +518,214 @@ def _build_density_balanced_groups(
     return groups
 
 
+def _split_two_column_if_needed(rgb: Image.Image) -> list[Image.Image]:
+    """Split a two-column TOC page into [left, right] strips if a clear center gutter exists."""
+    W, H = rgb.size
+    if W < 200 or H < 200:
+        return [rgb]
+    w_s = min(240, W)
+    h_s = max(1, round(H * (w_s / W)))
+    gray = rgb.convert("L").resize((w_s, h_s), Image.Resampling.BILINEAR)
+    pixels = list(gray.getdata())
+
+    r_top = int(0.15 * h_s)
+    body_rows = max(1, h_s - r_top)
+    c_lo = int(0.46 * w_s)
+    c_hi = int(0.54 * w_s)
+    col_dark = [0] * w_s
+    for r in range(r_top, h_s):
+        row_start = r * w_s
+        for c in range(w_s):
+            if pixels[row_start + c] < 230:
+                col_dark[c] += 1
+
+    left_ink = sum(col_dark[:c_lo]) / max(1, c_lo * body_rows)
+    right_ink = sum(col_dark[c_hi:]) / max(1, (w_s - c_hi) * body_rows)
+    if left_ink <= 0.015 or right_ink <= 0.015:
+        return [rgb]
+
+    best_gutter: tuple[int, int] | None = None
+    cur_start: int | None = None
+    for c in range(c_lo, c_hi + 1):
+        is_empty = (col_dark[c] / body_rows) < 0.01
+        if is_empty:
+            if cur_start is None:
+                cur_start = c
+        else:
+            if cur_start is not None:
+                length = c - cur_start
+                if length >= 3 and (best_gutter is None or length > best_gutter[1] - best_gutter[0]):
+                    best_gutter = (cur_start, c)
+                cur_start = None
+    if cur_start is not None:
+        length = (c_hi + 1) - cur_start
+        if length >= 3 and (best_gutter is None or length > best_gutter[1] - best_gutter[0]):
+            best_gutter = (cur_start, c_hi + 1)
+
+    if best_gutter is None:
+        return [rgb]
+
+    cx_s = (best_gutter[0] + best_gutter[1]) / 2.0
+    cx = max(20, min(W - 20, round(cx_s * (W / w_s))))
+    return [
+        rgb.crop((0, 0, min(W, cx + 6), H)),
+        rgb.crop((max(0, cx - 6), 0, W, H)),
+    ]
+
+
+def stitch_and_split_toc_images(
+    image_paths: list[Path],
+    out_dir: Path,
+    *,
+    target_slices: int = 32,
+    min_slice_height: int = 420,
+    jpeg_quality: int = 85,
+) -> list[tuple[Path, int, int]]:
+    """Stitch ordered TOC pages vertically (splitting 2-column pages first) and cut into <= target_slices whitespace-safe slices."""
+    if not image_paths:
+        return []
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    strips: list[tuple[Image.Image, int]] = []
+    for p in image_paths:
+        m = re.search(r"(\d+)$", p.stem)
+        page_num = int(m.group(1)) if m else 1
+        with Image.open(p) as im:
+            rgb = im.convert("RGB")
+            for part in _split_two_column_if_needed(rgb):
+                strips.append((part.copy(), page_num))
+
+    if not strips:
+        return []
+
+    canvas_w = min(1400, max(im.width for im, _ in strips))
+    norm_strips: list[tuple[Image.Image, int]] = []
+    for im, page_num in strips:
+        if im.width != canvas_w:
+            new_h = max(1, round(im.height * (canvas_w / im.width)))
+            im = im.resize((canvas_w, new_h), Image.Resampling.LANCZOS)
+        norm_strips.append((im, page_num))
+
+    gap = 16
+    total_h = sum(im.height for im, _ in norm_strips) + gap * max(0, len(norm_strips) - 1)
+    canvas = Image.new("RGB", (canvas_w, total_h), (255, 255, 255))
+    strip_spans: list[tuple[int, int, int]] = []
+    y_cursor = 0
+    for im, page_num in norm_strips:
+        canvas.paste(im, (0, y_cursor))
+        strip_spans.append((y_cursor, y_cursor + im.height, page_num))
+        y_cursor += im.height + gap
+
+    n_slices = min(max(1, target_slices), max(1, total_h // max(1, min_slice_height)))
+    if n_slices <= 1:
+        out_path = out_dir / "slice_001.jpg"
+        canvas.save(out_path, format="JPEG", quality=jpeg_quality, optimize=True)
+        return [(out_path, strip_spans[0][2], strip_spans[-1][2])]
+
+    w_s = min(200, canvas_w)
+    h_s = max(1, round(total_h * (w_s / canvas_w)))
+    gray = canvas.convert("L").resize((w_s, h_s), Image.Resampling.BILINEAR)
+    pixels = list(gray.getdata())
+    row_dark = [0] * h_s
+    for r in range(h_s):
+        row_start = r * w_s
+        cnt = 0
+        for c in range(w_s):
+            if pixels[row_start + c] < 230:
+                cnt += 1
+        row_dark[r] = cnt
+
+    scale_y = h_s / total_h
+    search_win = max(60, int(0.35 * total_h / n_slices))
+    cuts: list[int] = [0]
+    for k in range(1, n_slices):
+        prev_cut = cuts[-1]
+        ideal_y = round(k * total_h / n_slices)
+        lo_y = max(prev_cut + min_slice_height // 2, ideal_y - search_win)
+        hi_y = min(total_h - min_slice_height // 2, ideal_y + search_win)
+        if lo_y >= hi_y:
+            cuts.append(max(prev_cut + 50, min(total_h - 50, ideal_y)))
+            continue
+
+        r_lo = max(0, int(lo_y * scale_y))
+        r_hi = min(h_s - 1, int(hi_y * scale_y))
+        ideal_r = ideal_y * scale_y
+        runs: list[tuple[int, int]] = []
+        cur_r: int | None = None
+        for r in range(r_lo, r_hi + 1):
+            if (row_dark[r] / w_s) < 0.005:
+                if cur_r is None:
+                    cur_r = r
+            else:
+                if cur_r is not None:
+                    if r - cur_r >= 2:
+                        runs.append((cur_r, r))
+                    cur_r = None
+        if cur_r is not None and (r_hi + 1 - cur_r) >= 2:
+            runs.append((cur_r, r_hi + 1))
+
+        if runs:
+            best_run = max(runs, key=lambda rg: (rg[1] - rg[0], -abs((rg[0] + rg[1]) / 2.0 - ideal_r)))
+            cy_s = (best_run[0] + best_run[1]) / 2.0
+            cy = max(lo_y, min(hi_y, round(cy_s / scale_y)))
+        else:
+            cy = ideal_y
+        cuts.append(cy)
+    cuts.append(total_h)
+
+    results: list[tuple[Path, int, int]] = []
+    for idx in range(len(cuts) - 1):
+        y0 = max(0, cuts[idx] - (4 if idx > 0 else 0))
+        y1 = min(total_h, cuts[idx + 1] + (4 if idx + 1 < len(cuts) - 1 else 0))
+        if y1 - y0 < 20:
+            continue
+        overlapping = [p for sy0, sy1, p in strip_spans if sy1 > y0 and sy0 < y1]
+        fp = overlapping[0] if overlapping else strip_spans[0][2]
+        lp = overlapping[-1] if overlapping else strip_spans[-1][2]
+        out_path = out_dir / f"slice_{len(results) + 1:03d}.jpg"
+        canvas.crop((0, y0, canvas_w, y1)).save(out_path, format="JPEG", quality=jpeg_quality, optimize=True)
+        results.append((out_path, fp, lp))
+
+    return results
+
+
 def recognize_two_stage(
     toc_images: list[Path],
     work_dir: Path,
     call_llm: Callable[[str, str, list[Path]], str],
     call_content_llm: Callable[[str, str, list[Path]], str],
     *,
-    max_workers: int = 10,
+    max_workers: int = 32,
     max_attempts: int = 3,
     page_densities: dict[int, int] | None = None,
+    global_concurrency: int = 32,
 ) -> str:
+    del page_densities
     result_dir = work_dir / "toc_page_results"
     result_dir.mkdir(parents=True, exist_ok=True)
 
     ordered_images = sorted(toc_images, key=lambda path: int(path.stem.rsplit("_", 1)[-1]))
     if not ordered_images:
         raise RuntimeError("没有可识别的目录图片")
-    image_groups = _build_density_balanced_groups(
-        ordered_images,
-        max_workers=max_workers,
-        page_densities=page_densities,
-    )
-    group_count = len(image_groups)
 
-    def recognize_group(image_group: list[Path]) -> tuple[int, int, str]:
-        first_page = int(image_group[0].stem.rsplit("_", 1)[-1])
-        last_page = int(image_group[-1].stem.rsplit("_", 1)[-1])
+    target_slices = min(max(1, global_concurrency), max(len(ordered_images), max(1, max_workers)))
+    slice_specs = stitch_and_split_toc_images(
+        ordered_images,
+        work_dir / "toc_slices",
+        target_slices=target_slices,
+    )
+    if not slice_specs:
+        raise RuntimeError("目录长图切片结果为空")
+
+    def recognize_slice(slice_idx: int, slice_path: Path, first_page: int, last_page: int) -> tuple[int, int, int, str]:
         last_error: Exception | None = None
         raw = ""
         for attempt in range(1, max(1, max_attempts) + 1):
             try:
                 raw = call_llm(
-                    f"目录连续页识别-物理页{first_page}-{last_page}-尝试{attempt}",
+                    f"目录切片识别-物理页{first_page}-{last_page}-片{slice_idx}-尝试{attempt}",
                     GROUP_TOC_PROMPT,
-                    image_group,
+                    [slice_path],
                 )
                 break
             except Exception as exc:
@@ -558,22 +734,28 @@ def recognize_two_stage(
                     time.sleep(min(2 ** (attempt - 1), 4))
         else:
             raise RuntimeError(
-                f"物理页 {first_page}-{last_page} 连续识别失败 {max_attempts} 次"
+                f"物理页 {first_page}-{last_page} 切片 {slice_idx} 连续识别失败 {max_attempts} 次"
             ) from last_error
         cleaned = extract_page_block(raw)
         if not cleaned:
-            raise RuntimeError(f"物理页 {first_page}-{last_page} 的目录识别结果为空")
-        result_path = result_dir / f"physical_{first_page:04d}-{last_page:04d}.md"
+            return slice_idx, first_page, last_page, ""
+        result_path = result_dir / f"physical_{first_page:04d}-{last_page:04d}_s{slice_idx:03d}.md"
         result_path.write_text(cleaned + "\n", encoding="utf-8")
-        return first_page, last_page, cleaned
+        return slice_idx, first_page, last_page, cleaned
 
-    ordered_results: list[tuple[int, int, str]] = []
-    with ThreadPoolExecutor(max_workers=group_count, thread_name_prefix="toc-group") as pool:
-        futures = {pool.submit(recognize_group, image_group): image_group for image_group in image_groups}
+    raw_results: list[tuple[int, int, int, str]] = []
+    with ThreadPoolExecutor(max_workers=len(slice_specs), thread_name_prefix="toc-slice") as pool:
+        futures = {
+            pool.submit(recognize_slice, idx, slice_path, fp, lp): idx
+            for idx, (slice_path, fp, lp) in enumerate(slice_specs, 1)
+        }
         for future in as_completed(futures):
-            ordered_results.append(future.result())
+            raw_results.append(future.result())
 
-    ordered_results.sort(key=lambda item: item[0])
+    raw_results.sort(key=lambda item: item[0])
+    ordered_results = [(fp, lp, txt) for _idx, fp, lp, txt in raw_results if txt.strip()]
+    if not ordered_results:
+        raise RuntimeError("所有目录页的识别结果均为空")
     merged = "\n\n".join(
         f"--- 物理页 {first_page}-{last_page} ---\n{text}"
         for first_page, last_page, text in ordered_results
