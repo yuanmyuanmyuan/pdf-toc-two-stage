@@ -804,7 +804,12 @@ def recognize_two_stage(
                     encoding="utf-8",
                 )
                 return wrap_final_toc(fallback_toc)
-            raise RuntimeError(f"二阶段返回 PATCH，但补丁解析/应用失败: {exc}") from exc
+            (work_dir / "toc_review_summary.md").write_text(
+                f"# 目录审查结果\n\n- 状态：PATCH_IGNORED_KEEP_JOINED（补丁解析/应用失败，已自动保留一阶段预对齐结果：{exc}）\n"
+                f"- 内容概括：{summary}\n",
+                encoding="utf-8",
+            )
+            return wrap_final_toc(joined_toc)
 
         (work_dir / "toc_review_patches.json").write_text(
             json.dumps(patches, ensure_ascii=False, indent=2),
