@@ -21,7 +21,7 @@ GROUP_TOC_PROMPT = f"""按图片顺序提取这些连续目录页，每行格式
 严禁输出原书中的引导点线（如“……”或“....”），只保留标题、竖线和页码。
 你的输出将由程序直接与前后连续页组的结果拼接成完整目录。
 必须保持原始条目顺序，统一使用每级 2 个空格的层级缩进；去掉页眉、页脚和噪声。
-如遇双栏排版目录页，务必从上到下先完整读完左栏全部条目，再读右栏，严禁左右栏交替混行；如遇繁体/日文竖排目录，请按列从右到左、每列从上到下读取。
+如遇双栏排版目录页，务必从上到下先完整读完左栏全部条目，再读右栏，严禁左右栏交替混行。
 必须识别并保留页面中的“第一章／第1章／第一篇／第1单元／Chapter 1／Part I”等正式章节或分篇条目（若分篇/单元本身无页码，可只输出标题）；若“第X章”与章标题上下分两行排版、共用同一页码，请合并为一行“第X章 标题 | 页码”。
 不要添加图片序号、物理页码、分组标题、说明或 Markdown；严格保留原书目录的原始语种与文字（中文、英文、日文、法文、德文等），严禁翻译或改写标题；看不清处用 ?。
 输入图片可能混有封面、扉页、版权页、空白页、插图、序言/前言正文等非目录页面；若当前图片不含目录条目，请在 <TOC_PAGE></TOC_PAGE> 中直接留空，严禁将书名、版权信息、序言正文或地图文字硬编成目录行。
@@ -708,6 +708,8 @@ def recognize_two_stage(
     ordered_images = sorted(toc_images, key=lambda path: int(path.stem.rsplit("_", 1)[-1]))
     if not ordered_images:
         raise RuntimeError("没有可识别的目录图片")
+    if len(ordered_images) > 32:
+        raise RuntimeError(f"待识别目录页数过多 ({len(ordered_images)} > 32)，已中止以免浪费时间和 Token")
 
     target_slices = min(max(1, global_concurrency), max(len(ordered_images), max(1, max_workers)))
     slice_specs = stitch_and_split_toc_images(

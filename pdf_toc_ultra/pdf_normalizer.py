@@ -23,6 +23,39 @@ def normalized_scale(page: fitz.Page, target_long_side: float = TARGET_TOC_LONG_
     return target_long_side / max_dim
 
 
+def detect_content_bbox_norm(page: fitz.Page) -> tuple[float, float, float, float]:
+    """Return normalized ink bounding box (x0, y0, x1, y1) in [0, 1] to trim wide scan margins."""
+    max_dim = max(1.0, float(max(page.rect.width, page.rect.height)))
+    sc = 120.0 / max_dim
+    pix = page.get_pixmap(matrix=fitz.Matrix(sc, sc), colorspace=fitz.csGRAY, alpha=False)
+    w, h = pix.width, pix.height
+    if w < 16 or h < 16:
+        return (0.0, 0.0, 1.0, 1.0)
+    data = pix.samples
+    row_hits: list[int] = []
+    col_dark = [0] * w
+    for r in range(h):
+        row_start = r * w
+        cnt = 0
+        for c in range(w):
+            if data[row_start + c] < 230:
+                cnt += 1
+                col_dark[c] += 1
+        if cnt >= 2:
+            row_hits.append(r)
+    col_hits = [c for c, cnt in enumerate(col_dark) if cnt >= 2]
+    if not row_hits or not col_hits:
+        return (0.0, 0.0, 1.0, 1.0)
+    pad = 0.015
+    x0 = max(0.0, col_hits[0] / w - pad)
+    x1 = min(1.0, (col_hits[-1] + 1) / w + pad)
+    y0 = max(0.0, row_hits[0] / h - pad)
+    y1 = min(1.0, (row_hits[-1] + 1) / h + pad)
+    if (x1 - x0) < 0.15 or (y1 - y0) < 0.15:
+        return (0.0, 0.0, 1.0, 1.0)
+    return (x0, y0, x1, y1)
+
+
 def check_pdf_safety(
     pdf_path: Path,
     *,
@@ -50,116 +83,91 @@ def check_pdf_safety(
         doc.close()
 
 
-@dataclass
-class LogicalPdfMapping:
-    orig_pdf: Path
-    working_pdf: Path
-    orig_page_count: int
-    logical_page_count: int
-    # 1-based: logical_to_orig[logical_page - 1] == orig_physical_page (1-based)
-    logical_to_orig: list[int]
-    is_transformed: bool = False
-    has_spreads: bool = False
-    is_reversed: bool = False
-    is_rtl_spread: bool = False
-
-    def to_orig_page(self, logical_page: int) -> int:
-        if not self.logical_to_orig:
-            return max(1, min(self.orig_page_count, logical_page))
-        idx = max(0, min(len(self.logical_to_orig) - 1, int(logical_page) - 1))
-        return self.logical_to_orig[idx]
+@dataclass(frozen=True)
+class BookLayoutProfile:
+    reverse_order: bool = False
+    is_vertical_text: bool = False
+    learned_slots: tuple[str, ...] = ("TOP", "BOTTOM")
+    single_offset: int | None = None
 
 
-def prepare_logical_pdf(
-    pdf_path: Path,
-    work_dir: Path,
-    *,
-    rtl_spread: bool = False,
-    reverse_order: bool = False,
-    logger: Callable[[str], None] | None = None,
-) -> LogicalPdfMapping:
-    """Normalize horizontal 2-up spreads (via zero-reencode CropBox) and/or reversed page order."""
+def detect_2up_spread_pdf(pdf_path: Path) -> bool:
+    """Return True if the PDF contains a significant proportion of horizontal 2-up spread pages."""
     doc = fitz.open(pdf_path)
     try:
         n = doc.page_count
-        spread_flags = [
-            (float(doc.load_page(i).rect.width) / max(1.0, float(doc.load_page(i).rect.height))) >= SPREAD_ASPECT_THRESHOLD
+        if n <= 0:
+            return False
+        spread_count = sum(
+            1
             for i in range(n)
-        ]
-        spread_count = sum(1 for f in spread_flags if f)
-        has_spreads = spread_count >= max(2, int(n * 0.15))
-
-        if not has_spreads and not reverse_order:
-            return LogicalPdfMapping(
-                orig_pdf=pdf_path,
-                working_pdf=pdf_path,
-                orig_page_count=n,
-                logical_page_count=n,
-                logical_to_orig=list(range(1, n + 1)),
-                is_transformed=False,
-                has_spreads=False,
-                is_reversed=False,
-                is_rtl_spread=False,
-            )
-
-        work_dir.mkdir(parents=True, exist_ok=True)
-        out_logical = work_dir / "logical_normalized.pdf"
-        logical_doc = fitz.open()
-        logical_to_orig: list[int] = []
-        page_indices = list(range(n - 1, -1, -1)) if reverse_order else list(range(n))
-
-        for orig_idx in page_indices:
-            orig_page_no = orig_idx + 1
-            if has_spreads and spread_flags[orig_idx]:
-                r = doc.load_page(orig_idx).rect
-                mid_x = (r.x0 + r.x1) / 2.0
-                left_box = fitz.Rect(r.x0, r.y0, mid_x, r.y1)
-                right_box = fitz.Rect(mid_x, r.y0, r.x1, r.y1)
-                halves = [right_box, left_box] if rtl_spread else [left_box, right_box]
-                for box in halves:
-                    logical_doc.insert_pdf(doc, from_page=orig_idx, to_page=orig_idx)
-                    logical_doc[-1].set_cropbox(box)
-                    logical_to_orig.append(orig_page_no)
-            else:
-                logical_doc.insert_pdf(doc, from_page=orig_idx, to_page=orig_idx)
-                logical_to_orig.append(orig_page_no)
-
-        logical_doc.save(out_logical, garbage=0, deflate=False)
-        logical_count = logical_doc.page_count
-        logical_doc.close()
-
-        if logger:
-            logger(
-                f"[逻辑页归一化] 原页数={n} -> 逻辑单页数={logical_count} "
-                f"(双排页={spread_count}, 右开={rtl_spread}, 倒序={reverse_order})"
-            )
-        return LogicalPdfMapping(
-            orig_pdf=pdf_path,
-            working_pdf=out_logical,
-            orig_page_count=n,
-            logical_page_count=logical_count,
-            logical_to_orig=logical_to_orig,
-            is_transformed=True,
-            has_spreads=has_spreads,
-            is_reversed=reverse_order,
-            is_rtl_spread=rtl_spread,
+            if (float(doc.load_page(i).rect.width) / max(1.0, float(doc.load_page(i).rect.height))) >= SPREAD_ASPECT_THRESHOLD
         )
+        return spread_count >= max(2, int(n * 0.15))
     finally:
         doc.close()
 
 
-def map_toc_rows_to_original(
-    toc_rows: list[list[object]],
-    mapping: LogicalPdfMapping,
-) -> list[list[object]]:
-    """Map logical-PDF PyMuPDF TOC rows back to original PDF physical page numbers."""
-    if not mapping.is_transformed:
-        return toc_rows
-    mapped: list[list[object]] = []
-    for row in toc_rows:
-        lvl = int(row[0])
-        title = str(row[1])
-        logical_p = int(row[2])
-        orig_p = mapping.to_orig_page(logical_p)
-        mapped.append([lvl, title, orig_p])
-    return mapped
+def detect_vertical_text_pdf(pdf_path: Path, sample_pages: int = 5) -> bool:
+    """Fast pixel-projection check (<5ms/page, 0 OCR) to detect traditional vertical-column typesetting."""
+    doc = fitz.open(pdf_path)
+    try:
+        n = doc.page_count
+        if n <= 0:
+            return False
+        ratios = [0.25, 0.40, 0.55, 0.70, 0.85][: max(1, sample_pages)]
+        indices = sorted({max(0, min(n - 1, int(n * r))) for r in ratios})
+        vertical_votes = 0
+        valid_pages = 0
+        for idx in indices:
+            pg = doc.load_page(idx)
+            max_dim = max(1.0, float(max(pg.rect.width, pg.rect.height)))
+            sc = 240.0 / max_dim
+            pix = pg.get_pixmap(matrix=fitz.Matrix(sc, sc), colorspace=fitz.csGRAY, alpha=False)
+            w_s, h_s = pix.width, pix.height
+            if w_s < 40 or h_s < 40:
+                continue
+            data = pix.samples
+            r_top, r_bot = int(0.15 * h_s), int(0.88 * h_s)
+            c_lo, c_hi = int(0.12 * w_s), int(0.88 * w_s)
+            body_rows = max(1, r_bot - r_top)
+            body_cols = max(1, c_hi - c_lo)
+            col_dark = [0] * w_s
+            row_dark = [0] * h_s
+            for r in range(r_top, r_bot):
+                row_start = r * w_s
+                for c in range(c_lo, c_hi):
+                    if data[row_start + c] < 230:
+                        col_dark[c] += 1
+                        row_dark[r] += 1
+            total_ink = sum(col_dark[c_lo:c_hi])
+            if total_ink < body_rows * body_cols * 0.01:
+                continue
+            valid_pages += 1
+
+            def _count_transitions(counts: list[int], start: int, end: int, denom: int) -> tuple[int, int]:
+                ink_runs = 0
+                gaps = 0
+                in_ink = False
+                gap_len = 0
+                for i in range(start, end):
+                    if (counts[i] / denom) >= 0.015:
+                        if not in_ink:
+                            ink_runs += 1
+                            in_ink = True
+                        gap_len = 0
+                    else:
+                        gap_len += 1
+                        if gap_len >= 2:
+                            if in_ink:
+                                gaps += 1
+                            in_ink = False
+                return ink_runs, gaps
+
+            ink_cols, col_gaps = _count_transitions(col_dark, c_lo, c_hi, body_rows)
+            _ink_rows, row_gaps = _count_transitions(row_dark, r_top, r_bot, body_cols)
+            if ink_cols >= 5 and col_gaps > row_gaps:
+                vertical_votes += 1
+        return valid_pages > 0 and vertical_votes * 2 >= valid_pages
+    finally:
+        doc.close()

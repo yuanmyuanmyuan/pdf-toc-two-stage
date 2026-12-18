@@ -13,13 +13,18 @@ except ImportError:
 import numpy as np
 
 
-from pdf_toc_ultra.pdf_normalizer import TARGET_PAGENO_LONG_SIDE, normalized_scale
+from pdf_toc_ultra.pdf_normalizer import (
+    TARGET_PAGENO_LONG_SIDE,
+    detect_content_bbox_norm,
+    normalized_scale,
+)
 
 Logger = Callable[[str], None]
 ShouldStop = Callable[[], bool]
 
 PAGE_NO_TOKEN_RE = re.compile(r"(?<!\d)(\d{1,5})(?!\d)")
 STRICT_PAGE_NO_RE = re.compile(r"^\s*(?:p\.?|page)?\s*[-.:—–]?\s*(\d{1,5})\s*[-.—–]?\s*$", re.I)
+COMPOUND_PAGE_NO_RE = re.compile(r"^\s*\d{1,2}\s*[-–—~·_]{1,3}\s*(\d{1,4})\s*$")
 
 # Strip chapter/section/figure/table prefixes, decimals, ranges, years, and units
 _NOISE_PATTERNS = [
@@ -160,7 +165,43 @@ def recognize_printed_page_no(
     scale: float,
     expected_printed_page: int | None,
     max_printed_page: int,
+    learned_slots: tuple[str, ...] | None = None,
 ) -> tuple[int | None, float, list[dict[str, Any]]]:
+    if learned_slots:
+        fast_cands = _extract_page_candidates_fast(
+            page,
+            ocr=ocr,
+            slots=learned_slots,
+            max_printed_page=max_printed_page,
+        )
+        scored: list[dict[str, Any]] = []
+        for val, slot_name, base_sc in fast_cands:
+            if not (1 <= val <= max_printed_page):
+                continue
+            expected_score = 0.0
+            if expected_printed_page is not None:
+                delta = abs(val - expected_printed_page)
+                if delta > MAX_EXPECTED_PAGE_DELTA:
+                    continue
+                expected_score = max(0.0, 5.0 - min(delta, MAX_EXPECTED_PAGE_DELTA) / 10.0)
+            total_sc = float(base_sc) + expected_score
+            scored.append({
+                "printed_page": val,
+                "score": round(total_sc, 4),
+                "text": str(val),
+                "region": f"learned_{slot_name}",
+                "ocr_score": round(min(1.0, float(base_sc)), 4),
+                "strict": float(base_sc) >= 4.0,
+                "expected": expected_printed_page,
+            })
+        if not scored:
+            return None, 0.0, []
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        best = scored[0]
+        if not best.get("strict") and float(best["score"]) < 5.0:
+            return None, 0.0, scored[:5]
+        return int(best["printed_page"]), float(best["score"]), scored[:5]
+
     candidates: list[dict[str, Any]] = []
     crop_scale = normalized_scale(page, TARGET_PAGENO_LONG_SIDE)
 
@@ -172,12 +213,16 @@ def recognize_printed_page_no(
                 continue
 
             strict_match = STRICT_PAGE_NO_RE.match(raw_text)
+            compound_match = COMPOUND_PAGE_NO_RE.match(raw_text) if not strict_match else None
             strict = False
             header_footer = False
             tokens: list[int] = []
 
             if strict_match:
                 tokens = [int(strict_match.group(1))]
+                strict = True
+            elif compound_match:
+                tokens = [int(compound_match.group(1))]
                 strict = True
             else:
                 cleaned = _clean_header_footer_text(raw_text)
@@ -349,6 +394,7 @@ def _observe_page(
     candidates_by_physical: dict[str, list[dict[str, Any]]],
     logger: Logger | None,
     force_if_unknown: bool = False,
+    learned_slots: tuple[str, ...] | None = None,
 ) -> None:
     if physical_page in observations and not (force_if_unknown and observations[physical_page] is None):
         return
@@ -362,6 +408,7 @@ def _observe_page(
         scale=scale,
         expected_printed_page=expected_printed_page,
         max_printed_page=max_printed_page,
+        learned_slots=learned_slots,
     )
     observations[physical_page] = printed
     candidates_by_physical[str(physical_page)] = candidates
@@ -383,6 +430,7 @@ def _binary_observe_physical_pages(
     max_linear_span: int,
     force_unknown_with_expected: bool = False,
     ranges: list[tuple[int, int]] | None = None,
+    learned_slots: tuple[str, ...] | None = None,
 ) -> None:
     del max_linear_span
     raw_ranges = ranges or [(1, total_pages)]
@@ -404,6 +452,7 @@ def _binary_observe_physical_pages(
                 candidates_by_physical=candidates_by_physical,
                 logger=logger,
                 force_if_unknown=force_unknown_with_expected,
+                learned_slots=learned_slots,
             )
             continue
         stack.append((left, right))
@@ -419,6 +468,7 @@ def _binary_observe_physical_pages(
                 candidates_by_physical=candidates_by_physical,
                 logger=logger,
                 force_if_unknown=force_unknown_with_expected,
+                learned_slots=learned_slots,
             )
 
     while stack:
@@ -453,6 +503,7 @@ def _binary_observe_physical_pages(
             candidates_by_physical=candidates_by_physical,
             logger=logger,
             force_if_unknown=force_unknown_with_expected,
+            learned_slots=learned_slots,
         )
         stack.append((mid, right))
         stack.append((left, mid))
@@ -586,6 +637,7 @@ def build_page_map(
     max_linear_span: int = 24,
     anchor_physical_page: int | None = None,
     anchor_printed_page: int | None = None,
+    learned_slots: tuple[str, ...] | None = None,
 ) -> tuple[Path, int, int]:
     out_dir.mkdir(parents=True, exist_ok=True)
     page_map_path = out_dir / "page_map.json"
@@ -594,11 +646,12 @@ def build_page_map(
     candidates_by_physical: dict[str, list[dict[str, Any]]] = {}
     ocr_info = getattr(ocr, "_codex_ocr_info", {})
     if logger:
+        slot_desc = f"learned_slots={learned_slots}" if learned_slots else f"crop_regions={len(PAGE_NO_CROP_REGIONS)}"
         logger(
             "[OCR] page_map model="
             f"{ocr_info.get('ocr_version', 'unknown')}, "
             f"device={ocr_info.get('device', 'unknown')}, "
-            f"lang={ocr_info.get('lang', 'unknown')}, crop_regions={len(PAGE_NO_CROP_REGIONS)}"
+            f"lang={ocr_info.get('lang', 'unknown')}, {slot_desc}"
         )
 
     doc = fitz.open(pdf_path)
@@ -628,6 +681,7 @@ def build_page_map(
                 observations=observations,
                 candidates_by_physical=candidates_by_physical,
                 logger=logger,
+                learned_slots=learned_slots,
             )
             if observations.get(anchor_physical_page) is None:
                 observations[anchor_physical_page] = anchor_printed_page
@@ -672,6 +726,7 @@ def build_page_map(
                 expected_for=lambda _physical: None,
                 max_linear_span=max_linear_span,
                 ranges=bisect_ranges,
+                learned_slots=learned_slots,
             )
             body_start_physical_page = _infer_body_start_from_observations(
                 observations,
@@ -700,6 +755,7 @@ def build_page_map(
             max_linear_span=max_linear_span,
             force_unknown_with_expected=True,
             ranges=bisect_ranges,
+            learned_slots=learned_slots,
         )
     finally:
         doc.close()
@@ -916,6 +972,11 @@ def _extract_nums_from_text(raw_text: str, max_printed_page: int) -> list[tuple[
         val = int(m_strict.group(1))
         if 1 <= val <= max_printed_page:
             return [(val, 5.0)]
+    m_compound = COMPOUND_PAGE_NO_RE.match(text)
+    if m_compound:
+        val = int(m_compound.group(1))
+        if 1 <= val <= max_printed_page:
+            return [(val, 4.8)]
     cleaned = _clean_header_footer_text(text)
     if not cleaned:
         return []
@@ -950,11 +1011,19 @@ def _extract_page_candidates_fast(
     rect = page.rect
     scale = normalized_scale(page, TARGET_PAGENO_LONG_SIDE)
     candidates: dict[tuple[int, str], float] = {}
+    bx0, by0, bx1, by1 = detect_content_bbox_norm(page)
+    bw = max(0.2, bx1 - bx0)
+    bh = max(0.2, by1 - by0)
+    slot_rects: dict[str, tuple[float, float, float, float]] = {
+        "TOP": (bx0, by0, bx1, min(1.0, by0 + bh * 0.14)),
+        "BOTTOM": (bx0, max(0.0, by1 - bh * 0.14), bx1, by1),
+        "LEFT": (bx0, by0 + bh * 0.06, min(1.0, bx0 + bw * 0.14), by1 - bh * 0.06),
+        "RIGHT": (max(0.0, bx1 - bw * 0.14), by0 + bh * 0.06, bx1, by1 - bh * 0.06),
+    }
 
     # 1. Native embedded text fast path (0 OCR)
-    native_hits = False
     for slot in slots:
-        x0, y0, x1, y1 = _BAND_RECTS[slot]
+        x0, y0, x1, y1 = slot_rects.get(slot, _BAND_RECTS[slot])
         clip = fitz.Rect(
             rect.x0 + rect.width * x0,
             rect.y0 + rect.height * y0,
@@ -966,7 +1035,6 @@ def _extract_page_candidates_fast(
         except Exception:
             words = []
         if words:
-            native_hits = True
             grouped: dict[tuple[int, int], list[tuple[float, str]]] = defaultdict(list)
             for w in words:
                 if len(w) >= 7 and str(w[4]).strip():
@@ -978,13 +1046,13 @@ def _extract_page_candidates_fast(
                     key = (val, slot)
                     if sc > candidates.get(key, 0.0):
                         candidates[key] = sc
-    if native_hits:
+    if candidates:
         return sorted(((v, s, sc) for (v, s), sc in candidates.items()), key=lambda x: (-x[2], x[0]))[:8]
 
     # 2. Stitch requested bands into ONE image -> ONE GPU OCR call
     band_arrays: list[tuple[str, np.ndarray]] = []
     for slot in slots:
-        x0, y0, x1, y1 = _BAND_RECTS[slot]
+        x0, y0, x1, y1 = slot_rects.get(slot, _BAND_RECTS[slot])
         clip = fitz.Rect(
             rect.x0 + rect.width * x0,
             rect.y0 + rect.height * y0,
@@ -1175,6 +1243,7 @@ def detect_multivolume_skeleton(
             return {
                 "is_multivolume": False,
                 "volumes": [],
+                "single_offset": int(groups[0]["offset"]),
                 "learned_slots": learned_slots,
                 "missing_warnings": [],
                 "observed_pages": len(cand_cache),
@@ -1204,6 +1273,7 @@ def detect_multivolume_skeleton(
             return {
                 "is_multivolume": False,
                 "volumes": [],
+                "single_offset": int(vol_groups[0]["offset"]),
                 "learned_slots": learned_slots,
                 "missing_warnings": missing_warnings,
                 "observed_pages": len(cand_cache),
@@ -1263,5 +1333,90 @@ def detect_multivolume_skeleton(
             "missing_warnings": missing_warnings,
             "observed_pages": len(cand_cache),
         }
+    finally:
+        doc.close()
+
+
+def detect_reading_order(
+    pdf_path: Path,
+    ocr,
+    *,
+    logger: Logger | None = None,
+) -> tuple[bool, bool]:
+    """Auto-detect (rtl_spread, reverse_order) from page-number order on a few middle sample pages."""
+    if ocr is None:
+        return False, False
+    doc = fitz.open(pdf_path)
+    try:
+        n = doc.page_count
+        if n < 6:
+            return False, False
+        spread_idxs = [
+            i for i in range(n)
+            if (float(doc.load_page(i).rect.width) / max(1.0, float(doc.load_page(i).rect.height))) >= 1.15
+        ]
+        has_spreads = len(spread_idxs) >= max(2, int(n * 0.15))
+
+        rtl_votes = 0
+        ltr_votes = 0
+        rev_votes = 0
+        fwd_votes = 0
+
+        if has_spreads:
+            sample_idxs = sorted({spread_idxs[len(spread_idxs) // 3], spread_idxs[len(spread_idxs) // 2], spread_idxs[(2 * len(spread_idxs)) // 3]})
+            spread_vals: list[tuple[int, int]] = []
+            for idx in sample_idxs:
+                pg = doc.load_page(idx)
+                r = pg.rect
+                mid_x = (r.x0 + r.x1) / 2.0
+                tmp = fitz.open()
+                try:
+                    tmp.insert_pdf(doc, from_page=idx, to_page=idx)
+                    tmp[0].set_cropbox(fitz.Rect(r.x0, r.y0, mid_x, r.y1))
+                    left_cands = _extract_page_candidates_fast(tmp[0], ocr=ocr, slots=("TOP", "BOTTOM"), max_printed_page=n * 2 + 500)
+                    tmp.insert_pdf(doc, from_page=idx, to_page=idx)
+                    tmp[1].set_cropbox(fitz.Rect(mid_x, r.y0, r.x1, r.y1))
+                    right_cands = _extract_page_candidates_fast(tmp[1], ocr=ocr, slots=("TOP", "BOTTOM"), max_printed_page=n * 2 + 500)
+                finally:
+                    tmp.close()
+                left_nums = {v for v, _s, _sc in left_cands[:4]}
+                right_nums = {v for v, _s, _sc in right_cands[:4]}
+                matched_rtl = [lv for lv in left_nums if (lv - 1) in right_nums]
+                matched_ltr = [lv for lv in left_nums if (lv + 1) in right_nums]
+                if matched_rtl and not matched_ltr:
+                    rtl_votes += 1
+                    spread_vals.append((idx + 1, min(matched_rtl)))
+                elif matched_ltr and not matched_rtl:
+                    ltr_votes += 1
+                    spread_vals.append((idx + 1, min(matched_ltr)))
+            if len(spread_vals) >= 2:
+                if spread_vals[-1][1] < spread_vals[0][1]:
+                    rev_votes += 2
+                elif spread_vals[-1][1] > spread_vals[0][1]:
+                    fwd_votes += 2
+        else:
+            # Check slope -1 (p + val == const) vs slope +1 (p - val == const) on 2 middle clusters
+            for center in sorted({max(3, n // 3), max(3, (2 * n) // 3)}):
+                p_list = [p for p in (center - 2, center, center + 2) if 1 <= p <= n]
+                c_by_p = {
+                    p: _extract_page_candidates_fast(doc.load_page(p - 1), ocr=ocr, slots=("TOP", "BOTTOM"), max_printed_page=n + 500)
+                    for p in p_list
+                }
+                fwd_cnt: dict[int, int] = defaultdict(int)
+                rev_cnt: dict[int, int] = defaultdict(int)
+                for p, cands in c_by_p.items():
+                    for val in {v for v, _s, _sc in cands[:5]}:
+                        fwd_cnt[p - val] += 1
+                        rev_cnt[p + val] += 1
+                if max(rev_cnt.values(), default=0) >= 2 and max(rev_cnt.values(), default=0) > max(fwd_cnt.values(), default=0):
+                    rev_votes += 1
+                elif max(fwd_cnt.values(), default=0) >= 2:
+                    fwd_votes += 1
+
+        rtl_spread = rtl_votes >= 2 and rtl_votes > ltr_votes
+        reverse_order = rev_votes >= 2 and rev_votes > fwd_votes
+        if logger and (rtl_spread or reverse_order):
+            logger(f"[读向探测] 自动检测到特殊读向: rtl_spread={rtl_spread}, reverse_order={reverse_order}")
+        return rtl_spread, reverse_order
     finally:
         doc.close()

@@ -10,6 +10,8 @@ except ImportError:
     import fitz  # type: ignore[no-redef]
 import numpy as np
 
+from pdf_toc_ultra.pdf_normalizer import TARGET_TOC_LONG_SIDE, normalized_scale
+
 MU_VARIANTS = ["目", "录", "錄", "彔"]
 TAIL_VARIANTS = ["录", "錄", "彔"]
 PREFIX_PATTERNS = [r"总", r"第", r"章节", r"章節", r"全书", r"全書", r"详细", r"詳細"]
@@ -161,7 +163,7 @@ def _ocr_page_single_pass(page: fitz.Page, ocr, scale: float) -> tuple[str, int,
         all_nos = right_nos | bottom_nos
         return embedded_text, len(all_nos), {"right": len(right_nos), "bottom": len(bottom_nos)}
 
-    ocr_scale = max(1.5, scale * 1.1)
+    ocr_scale = normalized_scale(page, TARGET_TOC_LONG_SIDE)
     pix = page.get_pixmap(matrix=fitz.Matrix(ocr_scale, ocr_scale), alpha=False)
     width = max(1.0, float(pix.width))
     height = max(1.0, float(pix.height))
@@ -294,7 +296,6 @@ def scan_toc_candidate_pages(
     try:
         end_idx = min(doc.page_count - 1, max(0, search_end_idx))
         can_batch = ocr is not None and callable(getattr(ocr, "predict", None))
-        ocr_scale = max(1.5, scale * 1.1)
         batch_indices: list[int] = []
         batch_arrs: list[np.ndarray] = []
         batch_dims: list[tuple[float, float]] = []
@@ -330,7 +331,8 @@ def scan_toc_candidate_pages(
                 ocr_text, edge_cnt, edge_counts = _ocr_page_single_pass(page, ocr=ocr, scale=scale)
                 _record(idx, end_idx, ocr_text, edge_cnt, edge_counts)
                 continue
-            pix = page.get_pixmap(matrix=fitz.Matrix(ocr_scale, ocr_scale), alpha=False)
+            eff_scale = normalized_scale(page, TARGET_TOC_LONG_SIDE)
+            pix = page.get_pixmap(matrix=fitz.Matrix(eff_scale, eff_scale), alpha=False)
             arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n).copy()
             if pix.n == 1:
                 arr = np.repeat(arr, 3, axis=2)
