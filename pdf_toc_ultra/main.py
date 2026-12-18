@@ -41,9 +41,17 @@ from pdf_toc_ultra.llm_client import (
     infer_mid_printed_page,
 )
 from pdf_toc_ultra.ocr_runtime import FAST_DEVICE_MODE, FAST_OCR_SCALE, FAST_OCR_VERSION, TOC_OCR_VERSION, build_ocr
-from pdf_toc_ultra.page_map import build_page_map, recognize_printed_page_no
+from pdf_toc_ultra.page_map import build_page_map, detect_multivolume_skeleton, recognize_printed_page_no
+from pdf_toc_ultra.pdf_normalizer import (
+    LogicalPdfMapping,
+    TARGET_TOC_LONG_SIDE,
+    check_pdf_safety,
+    map_toc_rows_to_original,
+    normalized_scale,
+    prepare_logical_pdf,
+)
 from pdf_toc_ultra.toc_apply import apply_toc, parse_toc_markdown, spot_check_chapters
-from pdf_toc_ultra.toc_recognition import recognize_front_matter_toc, recognize_two_stage
+from pdf_toc_ultra.toc_recognition import fold_brief_toc_if_present, recognize_front_matter_toc, recognize_two_stage
 from pdf_toc_ultra.toc_scan import (
     keep_first_candidates_per_consecutive_run,
     scan_toc_candidate_pages,
@@ -858,6 +866,13 @@ class App(tk.Tk):
         def log(msg: str) -> None:
             self.after(0, self.append_log, f"[{working_pdf.name}] {msg}")
 
+        ok_safe, safe_reason, _ = check_pdf_safety(working_pdf)
+        if not ok_safe:
+            raise RuntimeError(f"安全保险拦截: {safe_reason}")
+        logical_mapping = prepare_logical_pdf(working_pdf, work_dir, logger=log)
+        working_pdf = logical_mapping.working_pdf
+        page_count = logical_mapping.logical_page_count
+
         def call_llm_line_a(stage: str, prompt: str, image_paths: list[Path]) -> str:
             trace_path = work_dir / "llm_trace.md"
             api_base = self.api_base_var.get().strip()
@@ -1005,6 +1020,138 @@ class App(tk.Tk):
             "page_map_result": (page_map_path, pm_body_start, page_offset),
         }
 
+    def _process_multivolume_pdf(
+        self,
+        working_pdf: Path,
+        out_pdf: Path,
+        work_dir: Path,
+        total_pages: int,
+        threshold: int,
+        volumes: list[dict[str, int]],
+        call_llm: Callable[[str, str, list[Path]], str],
+        call_content_llm: Callable[[str, str, list[Path]], str],
+        log: Callable[[str], None],
+        logical_mapping: LogicalPdfMapping | None = None,
+    ) -> str:
+        t_mv0 = time.perf_counter()
+        vol_tocs: list[tuple[dict[str, int], list[tuple[int, str, int]]]] = []
+        d = fitz.open(working_pdf)
+        try:
+            for vol in volumes:
+                vid = int(vol["volume_id"])
+                g_start = int(vol["gap_start"])
+                g_end = int(vol["gap_end"])
+                if g_end < g_start:
+                    vol_tocs.append((vol, []))
+                    continue
+                if g_end - g_start + 1 > 30:
+                    g_start = max(g_start, g_end - 29)
+                    log(f"[多册目录] 第{vid}册断层过长，自动收窄至正文前 30 页: {g_start}-{g_end}")
+                vol_dir = work_dir / f"vol_{vid:02d}"
+                vol_dir.mkdir(parents=True, exist_ok=True)
+                vol_images: list[Path] = []
+                for pno in range(g_start, g_end + 1):
+                    p = vol_dir / f"toc_{pno:04d}.jpg"
+                    pg = d.load_page(pno - 1)
+                    eff_scale = normalized_scale(pg, TARGET_TOC_LONG_SIDE)
+                    pix = pg.get_pixmap(matrix=fitz.Matrix(eff_scale, eff_scale), alpha=False)
+                    if pix.n > 3:
+                        pix = fitz.Pixmap(fitz.csRGB, pix)
+                    pix.save(p, jpg_quality=85)
+                    vol_images.append(p)
+                log(f"[多册目录] 第{vid}册断层直通 S1: pages={g_start}-{g_end} ({len(vol_images)}页)")
+                try:
+                    t_v0 = time.perf_counter()
+                    toc_reply = self._recognize_toc_images(vol_images, "", vol_dir, call_llm, call_content_llm)
+                    toc_text = extract_toc_block(toc_reply)
+                    if not toc_text.strip():
+                        vol_tocs.append((vol, []))
+                        continue
+                    toc_md = vol_dir / "toc_clean.md"
+                    toc_md.write_text(toc_text.strip() + "\n", encoding="utf-8")
+                    items = fold_brief_toc_if_present(parse_toc_markdown(toc_md))
+                    log(f"[多册目录] 第{vid}册识别完成: {len(items)} 条 ({time.perf_counter() - t_v0:.1f}s)")
+                    vol_tocs.append((vol, items))
+                except Exception as exc:
+                    log(f"[多册目录] 第{vid}册断层未检出独立目录 ({exc})，将尝试复用前册总目录")
+                    vol_tocs.append((vol, []))
+        finally:
+            d.close()
+
+        non_empty = [items for _v, items in vol_tocs if items]
+        if not non_empty:
+            raise RuntimeError("多册合订本各断层均未识别出有效目录")
+
+        toc_rows: list[list[object]] = []
+        if len(non_empty) == 1 and vol_tocs[0][1] and len(volumes) >= 2:
+            # Master TOC at Volume 1 with page-number reset across volumes
+            cur_idx = 0
+            prev_prt = 0
+            for lvl, title, prt in vol_tocs[0][1]:
+                if prev_prt >= 30 and prt <= 15 and cur_idx + 1 < len(volumes):
+                    cur_idx += 1
+                    log(f"[多册映射] 检测到总目录页码重置 ({prev_prt} -> {prt})，切换至第{volumes[cur_idx]['volume_id']}册 offset={volumes[cur_idx]['offset']}")
+                vol = volumes[cur_idx]
+                phys = max(int(vol["gap_start"]), min(int(vol["body_end"]), int(prt) + int(vol["offset"])))
+                toc_rows.append([max(1, int(lvl)), title, phys])
+                prev_prt = int(prt)
+        else:
+            for vol, items in vol_tocs:
+                if not items:
+                    continue
+                vid = int(vol["volume_id"])
+                toc_rows.append([1, f"第{vid}册", int(vol["body_start"])])
+                for lvl, title, prt in items:
+                    phys = max(int(vol["gap_start"]), min(int(vol["body_end"]), int(prt) + int(vol["offset"])))
+                    toc_rows.append([max(2, int(lvl) + 1), title, phys])
+
+        if logical_mapping is not None and logical_mapping.is_transformed:
+            toc_rows = map_toc_rows_to_original(toc_rows, logical_mapping)
+            target_source_pdf = logical_mapping.orig_pdf
+        else:
+            target_source_pdf = working_pdf
+
+        page_map_path = work_dir / "page_map.json"
+        page_map_path.write_text(
+            json.dumps(
+                {
+                    "mode": "multivolume",
+                    "total_pages": total_pages,
+                    "volumes": volumes,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        tmp_out = out_pdf.with_suffix(out_pdf.suffix + ".tmp")
+        if tmp_out.exists():
+            tmp_out.unlink()
+        doc = fitz.open(target_source_pdf)
+        try:
+            doc.set_toc(toc_rows)
+            doc.save(tmp_out, garbage=0, deflate=False)
+        finally:
+            doc.close()
+        tmp_out.replace(out_pdf)
+
+        _write_text(
+            work_dir / "process_meta.txt",
+            [
+                f"source={working_pdf}",
+                f"output={out_pdf}",
+                f"page_count={total_pages}",
+                f"toc_threshold={threshold}",
+                f"toc_method=multivolume_short_gap",
+                f"volumes={len(volumes)}",
+                f"page_map={page_map_path.name}",
+                f"toc_items={len(toc_rows)}",
+                f"multivolume_elapsed={time.perf_counter() - t_mv0:.1f}s",
+            ],
+        )
+        return f"toc_items={len(toc_rows)}, volumes={len(volumes)}, page_map={page_map_path.name}"
+
     def _process_pdf(
         self,
         working_pdf: Path,
@@ -1016,6 +1163,13 @@ class App(tk.Tk):
     ) -> str:
         def log(msg: str) -> None:
             self.after(0, self.append_log, f"[{working_pdf.name}] {msg}")
+
+        ok_safe, safe_reason, _ = check_pdf_safety(working_pdf)
+        if not ok_safe:
+            raise RuntimeError(f"安全保险拦截: {safe_reason}")
+        logical_mapping = prepare_logical_pdf(working_pdf, work_dir, logger=log)
+        working_pdf = logical_mapping.working_pdf
+        page_count = logical_mapping.logical_page_count
 
         def ensure_not_stopped() -> None:
             if self.stop_event.is_set():
@@ -1155,6 +1309,28 @@ class App(tk.Tk):
                 raise RuntimeError("PDF页数过少，无法按M-3/M/M+3建立中间页锚点")
 
             ensure_not_stopped()
+            with _GPU_OCR_LOCK:
+                mv_info = detect_multivolume_skeleton(
+                    pdf_path=working_pdf,
+                    total_pages=total_pages,
+                    ocr=ocr_scan,
+                    scale=FAST_OCR_SCALE,
+                    logger=log,
+                )
+            if mv_info.get("is_multivolume"):
+                return self._process_multivolume_pdf(
+                    working_pdf=working_pdf,
+                    out_pdf=out_pdf,
+                    work_dir=work_dir,
+                    total_pages=total_pages,
+                    threshold=threshold,
+                    volumes=mv_info["volumes"],
+                    call_llm=call_llm,
+                    call_content_llm=call_content_llm,
+                    log=log,
+                    logical_mapping=logical_mapping,
+                )
+
             mid_physical = max(4, min(total_pages - 3, total_pages // 2))
             mid_printed: int | None = None
             anchor_page_map: dict[str, int | None] = {}
