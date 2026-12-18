@@ -44,7 +44,6 @@ from pdf_toc_ultra.ocr_runtime import FAST_DEVICE_MODE, FAST_OCR_SCALE, FAST_OCR
 from pdf_toc_ultra.page_map import (
     build_page_map,
     detect_multivolume_skeleton,
-    detect_reading_order,
     recognize_printed_page_no,
 )
 from pdf_toc_ultra.pdf_normalizer import (
@@ -892,12 +891,6 @@ class App(tk.Tk):
             raise RuntimeError("入口预检拦截: 暂不支持竖排排版书籍")
         if detect_2up_spread_pdf(working_pdf):
             raise RuntimeError("入口预检拦截: 暂不支持双排宽页扫描书籍")
-        ocr_ver_pre = str(getattr(self, "_ocr_version", FAST_OCR_VERSION) or FAST_OCR_VERSION)
-        ocr_pre, _ = build_ocr("ch", ocr_ver_pre, FAST_DEVICE_MODE)
-        with _GPU_OCR_LOCK:
-            rtl_spread, reverse_order = detect_reading_order(working_pdf, ocr_pre, logger=log)
-        if rtl_spread or reverse_order:
-            raise RuntimeError(f"入口预检拦截: 暂不支持右开或倒序排版书籍 (右开={rtl_spread}, 倒序={reverse_order})")
 
         def call_llm_line_a(stage: str, prompt: str, image_paths: list[Path]) -> str:
             trace_path = work_dir / "llm_trace.md"
@@ -943,6 +936,8 @@ class App(tk.Tk):
                 scale=FAST_OCR_SCALE,
                 logger=log,
             )
+        if mv_info.get("is_reversed"):
+            raise RuntimeError("入口预检拦截: 暂不支持倒序排版书籍")
         layout_profile = BookLayoutProfile(
             reverse_order=False,
             is_vertical_text=False,
@@ -1108,7 +1103,7 @@ class App(tk.Tk):
                 for pno in range(g_start, g_end + 1):
                     p = vol_dir / f"toc_{pno:04d}.jpg"
                     pg = d.load_page(pno - 1)
-                    eff_scale = normalized_scale(pg, TARGET_TOC_LONG_SIDE)
+                    eff_scale = min(normalized_scale(pg, TARGET_TOC_LONG_SIDE), 1400.0 / max(1.0, float(pg.rect.width)))
                     pix = pg.get_pixmap(matrix=fitz.Matrix(eff_scale, eff_scale), alpha=False)
                     if pix.n > 3:
                         pix = fitz.Pixmap(fitz.csRGB, pix)
@@ -1230,12 +1225,6 @@ class App(tk.Tk):
             raise RuntimeError("入口预检拦截: 暂不支持竖排排版书籍")
         if detect_2up_spread_pdf(working_pdf):
             raise RuntimeError("入口预检拦截: 暂不支持双排宽页扫描书籍")
-        ocr_ver_pre = str(getattr(self, "_ocr_version", FAST_OCR_VERSION) or FAST_OCR_VERSION)
-        ocr_pre, _ = build_ocr("ch", ocr_ver_pre, FAST_DEVICE_MODE)
-        with _GPU_OCR_LOCK:
-            rtl_spread, reverse_order = detect_reading_order(working_pdf, ocr_pre, logger=log)
-        if rtl_spread or reverse_order:
-            raise RuntimeError(f"入口预检拦截: 暂不支持右开或倒序排版书籍 (右开={rtl_spread}, 倒序={reverse_order})")
 
         def ensure_not_stopped() -> None:
             if self.stop_event.is_set():
@@ -1396,6 +1385,8 @@ class App(tk.Tk):
                     scale=FAST_OCR_SCALE,
                     logger=log,
                 )
+            if mv_info.get("is_reversed"):
+                raise RuntimeError("入口预检拦截: 暂不支持倒序排版书籍")
             layout_profile = BookLayoutProfile(
                 reverse_order=False,
                 is_vertical_text=False,
@@ -1472,7 +1463,7 @@ class App(tk.Tk):
                     for physical_page in (mid_physical - 3, mid_physical, mid_physical + 3):
                         p = work_dir / f"mid_anchor_{physical_page:04d}.png"
                         pg = d.load_page(physical_page - 1)
-                        eff_scale = normalized_scale(pg, TARGET_TOC_LONG_SIDE)
+                        eff_scale = min(normalized_scale(pg, TARGET_TOC_LONG_SIDE), 1400.0 / max(1.0, float(pg.rect.width)))
                         pg.get_pixmap(matrix=fitz.Matrix(eff_scale, eff_scale), alpha=False).save(p)
                         anchor_images.append(p)
                 finally:
@@ -1642,7 +1633,7 @@ class App(tk.Tk):
                     ensure_not_stopped()
                     p = work_dir / f"toc_{pno + 1:04d}.jpg"
                     pg = d.load_page(pno)
-                    eff_scale = normalized_scale(pg, TARGET_TOC_LONG_SIDE)
+                    eff_scale = min(normalized_scale(pg, TARGET_TOC_LONG_SIDE), 1400.0 / max(1.0, float(pg.rect.width)))
                     pix = pg.get_pixmap(matrix=fitz.Matrix(eff_scale, eff_scale), alpha=False)
                     if pix.n > 3:
                         pix = fitz.Pixmap(fitz.csRGB, pix)

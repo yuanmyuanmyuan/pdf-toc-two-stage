@@ -434,6 +434,114 @@ def _binary_observe_physical_pages(
 ) -> None:
     del max_linear_span
     raw_ranges = ranges or [(1, total_pages)]
+
+    if learned_slots and ocr is not None:
+        def _record_stitched_batch(page_list: list[int]) -> None:
+            pending_pages = [
+                p for p in dict.fromkeys(page_list)
+                if 1 <= p <= total_pages and (p not in observations or (force_unknown_with_expected and observations[p] is None))
+            ]
+            if not pending_pages:
+                return
+            max_p = total_pages
+            for p in pending_pages:
+                exp_p = expected_for(p)
+                if exp_p is not None:
+                    max_p = max(max_p, exp_p + MAX_EXPECTED_PAGE_DELTA)
+            batch_cands = _extract_pages_candidates_stitched(
+                doc,
+                pending_pages,
+                ocr=ocr,
+                slots=learned_slots,
+                max_printed_page=max_p,
+            )
+            for p in pending_pages:
+                exp_p = expected_for(p)
+                scored: list[dict[str, Any]] = []
+                for val, slot_name, base_sc in batch_cands.get(p, []):
+                    if not (1 <= val <= max_p):
+                        continue
+                    exp_sc = 0.0
+                    if exp_p is not None:
+                        delta = abs(val - exp_p)
+                        if delta > MAX_EXPECTED_PAGE_DELTA:
+                            continue
+                        exp_sc = max(0.0, 5.0 - min(delta, MAX_EXPECTED_PAGE_DELTA) / 10.0)
+                    total_sc = float(base_sc) + exp_sc
+                    scored.append({
+                        "printed_page": val,
+                        "score": round(total_sc, 4),
+                        "text": str(val),
+                        "region": f"learned_{slot_name}",
+                        "ocr_score": round(min(1.0, float(base_sc)), 4),
+                        "strict": float(base_sc) >= 4.0,
+                        "expected": exp_p,
+                    })
+                scored.sort(key=lambda x: x["score"], reverse=True)
+                best = scored[0] if scored else None
+                if best is None or (not best.get("strict") and float(best["score"]) < 5.0):
+                    observations[p] = None
+                    candidates_by_physical[str(p)] = scored[:5]
+                    if logger:
+                        logger(f"[页码映射] 二分观测物理页 {p}: 印刷页 None, score=0.00")
+                else:
+                    observations[p] = int(best["printed_page"])
+                    candidates_by_physical[str(p)] = scored[:5]
+                    if logger:
+                        logger(f"[页码映射] 二分观测物理页 {p}: 印刷页 {observations[p]}, score={float(best['score']):.2f}")
+
+        # Round 1: sample evenly-spaced segment boundaries across all ranges in one stitched batch
+        round1_pages: list[int] = []
+        sub_intervals: list[tuple[int, int]] = []
+        for left, right in raw_ranges:
+            left = max(1, min(total_pages, int(left)))
+            right = max(1, min(total_pages, int(right)))
+            if left > right:
+                left, right = right, left
+            if left == right:
+                round1_pages.append(left)
+                continue
+            seg_n = max(2, min(12, (right - left) // 18)) if (right - left) >= 36 else 1
+            pts = sorted({left, right, *(left + (right - left) * i // seg_n for i in range(1, seg_n))})
+            round1_pages.extend(pts)
+            for b0, b1 in zip(pts, pts[1:]):
+                sub_intervals.append((b0, b1))
+
+        _record_stitched_batch(round1_pages)
+        active: list[tuple[int, int]] = []
+        for b0, b1 in sub_intervals:
+            if b1 - b0 <= 1:
+                continue
+            lp, rp = observations.get(b0), observations.get(b1)
+            if lp is not None and rp is not None and (rp - lp) == (b1 - b0):
+                if logger:
+                    logger(f"[页码映射] 线性区间确认: 物理页 {b0}-{b1}, 印刷页 {lp}-{rp}")
+            else:
+                active.append((b0, b1))
+
+        # Rounds 2..K: batch-bisect all unresolved intervals simultaneously (auto-spills across sheets if > max_stitch_dim)
+        while active:
+            if should_stop and should_stop():
+                raise RuntimeError("用户请求停止")
+            mids = [(l + r) // 2 for l, r in active if (r - l) > 1]
+            _record_stitched_batch(mids)
+            next_active: list[tuple[int, int]] = []
+            for l, r in active:
+                if (r - l) <= 1:
+                    continue
+                mid = (l + r) // 2
+                for a, b in ((l, mid), (mid, r)):
+                    if (b - a) <= 1:
+                        continue
+                    la, rb = observations.get(a), observations.get(b)
+                    if la is not None and rb is not None and (rb - la) == (b - a):
+                        if logger:
+                            logger(f"[页码映射] 线性区间确认: 物理页 {a}-{b}, 印刷页 {la}-{rb}")
+                    else:
+                        next_active.append((a, b))
+            active = next_active
+        return
+
     stack: list[tuple[int, int]] = []
     for left, right in raw_ranges:
         left = max(1, min(total_pages, int(left)))
@@ -1000,14 +1108,13 @@ def _extract_nums_from_text(raw_text: str, max_printed_page: int) -> list[tuple[
     return out
 
 
-def _extract_page_candidates_fast(
+def _prepare_stitched_page_bands(
     page: fitz.Page,
     *,
-    ocr,
-    slots: tuple[str, ...] = ("TOP", "BOTTOM"),
-    max_printed_page: int = 4000,
-) -> list[tuple[int, str, float]]:
-    """Single-call stitched band OCR returning deduplicated (printed_num, slot, score) candidates."""
+    slots: tuple[str, ...],
+    max_printed_page: int,
+) -> tuple[list[tuple[int, str, float]] | None, np.ndarray | None, list[tuple[str, int, int]], bool]:
+    """Return (native_cands, stitched_img, spans, is_horiz). native_cands is non-None if native text succeeded."""
     rect = page.rect
     scale = normalized_scale(page, TARGET_PAGENO_LONG_SIDE)
     candidates: dict[tuple[int, str], float] = {}
@@ -1021,7 +1128,6 @@ def _extract_page_candidates_fast(
         "RIGHT": (max(0.0, bx1 - bw * 0.14), by0 + bh * 0.06, bx1, by1 - bh * 0.06),
     }
 
-    # 1. Native embedded text fast path (0 OCR)
     for slot in slots:
         x0, y0, x1, y1 = slot_rects.get(slot, _BAND_RECTS[slot])
         clip = fitz.Rect(
@@ -1047,9 +1153,9 @@ def _extract_page_candidates_fast(
                     if sc > candidates.get(key, 0.0):
                         candidates[key] = sc
     if candidates:
-        return sorted(((v, s, sc) for (v, s), sc in candidates.items()), key=lambda x: (-x[2], x[0]))[:8]
+        native = sorted(((v, s, sc) for (v, s), sc in candidates.items()), key=lambda x: (-x[2], x[0]))[:8]
+        return native, None, [], True
 
-    # 2. Stitch requested bands into ONE image -> ONE GPU OCR call
     band_arrays: list[tuple[str, np.ndarray]] = []
     for slot in slots:
         x0, y0, x1, y1 = slot_rects.get(slot, _BAND_RECTS[slot])
@@ -1063,7 +1169,7 @@ def _extract_page_candidates_fast(
         band_arrays.append((slot, _pixmap_to_array(pix)))
 
     if not band_arrays:
-        return []
+        return [], None, [], True
 
     gap = 16
     is_horizontal_bands = all(s in ("TOP", "BOTTOM") for s, _ in band_arrays)
@@ -1092,14 +1198,29 @@ def _extract_page_candidates_fast(
             stitched[:h, x : x + w] = arr
             spans.append((slot, x, x + w))
             x += w + gap
+    return None, stitched, spans, is_horizontal_bands
 
-    entries = _ocr_array_entries(stitched, ocr)
+
+def _parse_stitched_entries(
+    entries: list[dict[str, Any]],
+    spans: list[tuple[str, int, int]],
+    is_horizontal_bands: bool,
+    max_printed_page: int,
+    gap: int = 16,
+) -> list[tuple[int, str, float]]:
+    if not spans:
+        return []
+    candidates: dict[tuple[int, str], float] = {}
     for entry in entries:
         box = entry.get("box")
         slot_hit = spans[0][0]
         if box is not None:
             b = np.array(box, dtype=float)
-            coord = float(b[:, 1].mean() if b.ndim == 2 else (b[1] + b[3]) / 2.0) if is_horizontal_bands else float(b[:, 0].mean() if b.ndim == 2 else (b[0] + b[2]) / 2.0)
+            coord = (
+                float(b[:, 1].mean() if b.ndim == 2 else (b[1] + b[3]) / 2.0)
+                if is_horizontal_bands
+                else float(b[:, 0].mean() if b.ndim == 2 else (b[0] + b[2]) / 2.0)
+            )
             for sname, s0, s1 in spans:
                 if s0 - gap <= coord <= s1 + gap:
                     slot_hit = sname
@@ -1110,8 +1231,136 @@ def _extract_page_candidates_fast(
             key = (val, slot_hit)
             if sc > candidates.get(key, 0.0):
                 candidates[key] = sc
-
     return sorted(((v, s, sc) for (v, s), sc in candidates.items()), key=lambda x: (-x[2], x[0]))[:8]
+
+
+def _extract_pages_candidates_stitched(
+    doc: fitz.Document,
+    page_nos: list[int],
+    *,
+    ocr,
+    slots: tuple[str, ...],
+    max_printed_page: int,
+    max_stitch_dim: int = 2400,
+    gap: int = 16,
+) -> dict[int, list[tuple[int, str, float]]]:
+    """Pack multiple pages' narrow bands into pixel-bounded stitched sheet(s) -> 1 OCR call per sheet."""
+    results: dict[int, list[tuple[int, str, float]]] = {}
+    pending: list[tuple[int, np.ndarray, list[tuple[str, int, int]], bool]] = []
+    for pno in page_nos:
+        native, stitched, spans, is_horiz = _prepare_stitched_page_bands(
+            doc.load_page(pno - 1), slots=slots, max_printed_page=max_printed_page
+        )
+        if native is not None:
+            results[pno] = native
+        elif stitched is not None:
+            pending.append((pno, stitched, spans, is_horiz))
+
+    if not pending:
+        return results
+
+    # Group pending strips dynamically by pixel budget (never hardcode a fixed page count)
+    sheets: list[list[tuple[int, np.ndarray, list[tuple[str, int, int]], bool]]] = []
+    cur_sheet: list[tuple[int, np.ndarray, list[tuple[str, int, int]], bool]] = []
+    cur_dim = 0
+    for item in pending:
+        _pno, arr, _spans, is_horiz = item
+        strip_dim = arr.shape[0] if is_horiz else arr.shape[1]
+        added = strip_dim if not cur_sheet else (gap + strip_dim)
+        if cur_sheet and (cur_dim + added) > max_stitch_dim:
+            sheets.append(cur_sheet)
+            cur_sheet = [item]
+            cur_dim = strip_dim
+        else:
+            cur_sheet.append(item)
+            cur_dim += added
+    if cur_sheet:
+        sheets.append(cur_sheet)
+
+    for sheet in sheets:
+        is_horiz = sheet[0][3]
+        if len(sheet) == 1:
+            pno, arr, spans, _ = sheet[0]
+            results[pno] = _parse_stitched_entries(_ocr_array_entries(arr, ocr), spans, is_horiz, max_printed_page)
+            continue
+
+        if is_horiz:
+            max_w = max(item[1].shape[1] for item in sheet)
+            total_h = sum(item[1].shape[0] for item in sheet) + gap * (len(sheet) - 1)
+            canvas = np.full((total_h, max_w, 3), 255, dtype=np.uint8)
+            sheet_index: list[tuple[int, int, int, list[tuple[str, int, int]]]] = []
+            y = 0
+            for pno, arr, sub_spans, _ in sheet:
+                h, w = arr.shape[:2]
+                canvas[y : y + h, :w] = arr
+                sheet_index.append((pno, y, y + h, sub_spans))
+                y += h + gap
+        else:
+            max_h = max(item[1].shape[0] for item in sheet)
+            total_w = sum(item[1].shape[1] for item in sheet) + gap * (len(sheet) - 1)
+            canvas = np.full((max_h, total_w, 3), 255, dtype=np.uint8)
+            sheet_index = []
+            x = 0
+            for pno, arr, sub_spans, _ in sheet:
+                h, w = arr.shape[:2]
+                canvas[:h, x : x + w] = arr
+                sheet_index.append((pno, x, x + w, sub_spans))
+                x += w + gap
+
+        entries = _ocr_array_entries(canvas, ocr)
+        per_page_entries: dict[int, list[dict[str, Any]]] = {pno: [] for pno, *_ in sheet_index}
+        for entry in entries:
+            box = entry.get("box")
+            if box is None:
+                continue
+            b = np.array(box, dtype=float)
+            coord = (
+                float(b[:, 1].mean() if b.ndim == 2 else (b[1] + b[3]) / 2.0)
+                if is_horiz
+                else float(b[:, 0].mean() if b.ndim == 2 else (b[0] + b[2]) / 2.0)
+            )
+            for pno, s0, s1, _sub in sheet_index:
+                if (s0 - gap * 0.5) <= coord <= (s1 + gap * 0.5):
+                    # Shift box coordinate into local strip frame for sub_span lookup
+                    local_entry = dict(entry)
+                    if b.ndim == 2:
+                        b_loc = b.copy()
+                        if is_horiz:
+                            b_loc[:, 1] -= s0
+                        else:
+                            b_loc[:, 0] -= s0
+                        local_entry["box"] = b_loc
+                    else:
+                        b_loc = b.copy()
+                        if is_horiz:
+                            b_loc[1] -= s0
+                            b_loc[3] -= s0
+                        else:
+                            b_loc[0] -= s0
+                            b_loc[2] -= s0
+                        local_entry["box"] = b_loc
+                    per_page_entries[pno].append(local_entry)
+                    break
+
+        for pno, _s0, _s1, sub_spans in sheet_index:
+            results[pno] = _parse_stitched_entries(per_page_entries[pno], sub_spans, is_horiz, max_printed_page)
+    return results
+
+
+def _extract_page_candidates_fast(
+    page: fitz.Page,
+    *,
+    ocr,
+    slots: tuple[str, ...] = ("TOP", "BOTTOM"),
+    max_printed_page: int = 4000,
+) -> list[tuple[int, str, float]]:
+    """Single-call stitched band OCR returning deduplicated (printed_num, slot, score) candidates."""
+    native, stitched, spans, is_horiz = _prepare_stitched_page_bands(page, slots=slots, max_printed_page=max_printed_page)
+    if native is not None:
+        return native
+    if stitched is None:
+        return []
+    return _parse_stitched_entries(_ocr_array_entries(stitched, ocr), spans, is_horiz, max_printed_page)
 
 
 def detect_multivolume_skeleton(
@@ -1147,34 +1396,56 @@ def detect_multivolume_skeleton(
             cand_cache[key] = res
             return res
 
-        def _probe_cluster(center: int, slots: tuple[str, ...]) -> tuple[int, int, str, int] | None:
-            """Return (center_phys, offset, slot_family, votes) via 3-page offset resonance."""
+        def _warm_clusters(cluster_centers: list[int], slots: tuple[str, ...]) -> None:
+            to_fetch: list[int] = []
+            seen_p: set[int] = set()
+            for c in cluster_centers:
+                for pno in (c - 2, c, c + 2):
+                    if 1 <= pno <= total_pages and pno not in seen_p and (pno, slots) not in cand_cache:
+                        seen_p.add(pno)
+                        to_fetch.append(pno)
+            if to_fetch:
+                batch_res = _extract_pages_candidates_stitched(
+                    doc, to_fetch, ocr=ocr, slots=slots, max_printed_page=total_pages + 500
+                )
+                for pno, res in batch_res.items():
+                    cand_cache[(pno, slots)] = res
+
+        def _probe_cluster(center: int, slots: tuple[str, ...]) -> tuple[tuple[int, int, str, int] | None, tuple[int, int, str, int] | None]:
+            """Return (forward_hit, reverse_hit) as (center_phys, offset_or_sum, slot_family, votes)."""
             probe_pages = [p for p in (center - 2, center, center + 2) if 1 <= p <= total_pages]
             if len(probe_pages) < 2:
-                return None
-            # Map (offset, slot_family) -> list of (phys, score)
-            votes: dict[tuple[int, str], list[tuple[int, float]]] = defaultdict(list)
+                return None, None
+            fwd_votes: dict[tuple[int, str], list[tuple[int, float]]] = defaultdict(list)
+            rev_votes: dict[tuple[int, str], list[tuple[int, float]]] = defaultdict(list)
             for p in probe_pages:
-                seen_page_keys: set[tuple[int, str]] = set()
+                seen_fwd: set[tuple[int, str]] = set()
+                seen_rev: set[tuple[int, str]] = set()
                 for val, slot, sc in _get_cands(p, slots):
                     fam = "SIDE" if slot in ("LEFT", "RIGHT") else slot
-                    off = p - val
-                    k = (off, fam)
-                    if k not in seen_page_keys:
-                        seen_page_keys.add(k)
-                        votes[k].append((p, sc))
-            best_key = None
-            best_score = (-1, -1.0)
-            for k, hits in votes.items():
-                if len(hits) >= 2:
-                    rank = (len(hits), sum(sc for _, sc in hits))
-                    if rank > best_score:
-                        best_score = rank
-                        best_key = k
-            if best_key is None:
-                return None
-            off, fam = best_key
-            return center, off, fam, len(votes[best_key])
+                    kf = (p - val, fam)
+                    if kf not in seen_fwd:
+                        seen_fwd.add(kf)
+                        fwd_votes[kf].append((p, sc))
+                    kr = (p + val, fam)
+                    if kr not in seen_rev:
+                        seen_rev.add(kr)
+                        rev_votes[kr].append((p, sc))
+
+            def _best(votes_map: dict[tuple[int, str], list[tuple[int, float]]]) -> tuple[int, int, str, int] | None:
+                best_k = None
+                best_s = (-1, -1.0)
+                for k, hits in votes_map.items():
+                    if len(hits) >= 2:
+                        rank = (len(hits), sum(sc for _, sc in hits))
+                        if rank > best_s:
+                            best_s = rank
+                            best_k = k
+                if best_k is None:
+                    return None
+                return center, best_k[0], best_k[1], len(votes_map[best_k])
+
+            return _best(fwd_votes), _best(rev_votes)
 
         step = min(max(45, total_pages // 8), 80)
         centers: list[int] = []
@@ -1184,39 +1455,69 @@ def detect_multivolume_skeleton(
             p += step
         centers.append(max(1, total_pages - 10))
 
-        # Pass 1: TOP + BOTTOM stitched single-call OCR
+        # Pass 1: warm first 3 clusters with TOP+BOTTOM in one GPU batch to lock slot, then batch-warm the rest
         active_slots: tuple[str, ...] = ("TOP", "BOTTOM")
         clusters: list[tuple[int, int, str, int]] = []
+        rev_clusters: list[tuple[int, int, str, int]] = []
         slot_votes: dict[str, int] = defaultdict(int)
-        for c in centers:
-            hit = _probe_cluster(c, active_slots)
-            if hit is not None:
-                clusters.append(hit)
-                slot_votes[hit[2]] += hit[3]
-                # Once we have strong slot consensus (>= 6 votes on one side), prune to that single band!
-                if len(active_slots) > 1 and sum(slot_votes.values()) >= 6:
-                    top_fam, top_cnt = max(slot_votes.items(), key=lambda kv: kv[1])
-                    if top_cnt >= 0.85 * sum(slot_votes.values()) and top_fam in ("TOP", "BOTTOM"):
-                        active_slots = (top_fam,)
+        head_n = min(3, len(centers))
+        _warm_clusters(centers[:head_n], active_slots)
+        for c in centers[:head_n]:
+            fwd_hit, rev_hit = _probe_cluster(c, active_slots)
+            if fwd_hit is not None:
+                clusters.append(fwd_hit)
+                slot_votes[fwd_hit[2]] += fwd_hit[3]
+            if rev_hit is not None:
+                rev_clusters.append(rev_hit)
+        if sum(slot_votes.values()) >= 6:
+            top_fam, top_cnt = max(slot_votes.items(), key=lambda kv: kv[1])
+            if top_cnt >= 0.85 * sum(slot_votes.values()) and top_fam in ("TOP", "BOTTOM"):
+                active_slots = (top_fam,)
+        if head_n < len(centers):
+            _warm_clusters(centers[head_n:], active_slots)
+            for c in centers[head_n:]:
+                fwd_hit, rev_hit = _probe_cluster(c, active_slots)
+                if fwd_hit is not None:
+                    clusters.append(fwd_hit)
+                    slot_votes[fwd_hit[2]] += fwd_hit[3]
+                if rev_hit is not None:
+                    rev_clusters.append(rev_hit)
 
-        # Fallback: if TOP+BOTTOM failed to find >= 2 resonant clusters, try LEFT+RIGHT side bands
-        if len(clusters) < 2:
+        # Fallback: if TOP+BOTTOM failed to find >= 2 forward/reverse clusters, batch-warm LEFT+RIGHT side bands
+        if len(clusters) < 2 and len(rev_clusters) < 2:
             active_slots = ("LEFT", "RIGHT")
             clusters = []
+            rev_clusters = []
             slot_votes.clear()
+            _warm_clusters(centers, active_slots)
             for c in centers:
-                hit = _probe_cluster(c, active_slots)
-                if hit is not None:
-                    clusters.append(hit)
-                    slot_votes[hit[2]] += hit[3]
+                fwd_hit, rev_hit = _probe_cluster(c, active_slots)
+                if fwd_hit is not None:
+                    clusters.append(fwd_hit)
+                    slot_votes[fwd_hit[2]] += fwd_hit[3]
+                if rev_hit is not None:
+                    rev_clusters.append(rev_hit)
 
         learned_slots = active_slots
         if logger and slot_votes:
             logger(f"[页码槽位学习] 锁定槽位={learned_slots}, 共鸣簇={len(clusters)}/{len(centers)}, 观测={len(cand_cache)}页")
 
+        if len(rev_clusters) >= 2 and len(rev_clusters) > len(clusters):
+            if logger:
+                logger(f"[倒序拦截] 检测到页码随物理页递减 (倒序共鸣簇={len(rev_clusters)}/{len(centers)})")
+            return {
+                "is_multivolume": False,
+                "is_reversed": True,
+                "volumes": [],
+                "learned_slots": learned_slots,
+                "missing_warnings": [],
+                "observed_pages": len(cand_cache),
+            }
+
         if len(clusters) < 2:
             return {
                 "is_multivolume": False,
+                "is_reversed": False,
                 "volumes": [],
                 "learned_slots": learned_slots,
                 "missing_warnings": [],
