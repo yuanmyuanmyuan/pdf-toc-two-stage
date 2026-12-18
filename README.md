@@ -8,11 +8,24 @@
 
 ## 系列三版本导航
 
-| 版本 | 适用设备 | 核心技术路线 | 特点 |
-| :--- | :--- | :--- | :--- |
-| **[pdf-toc-ultra](https://github.com/yuanmyuanmyuan/pdf-toc-ultra)**（本仓库） | 有 NVIDIA 显卡（推荐 ≥ 6GB 显存） | 本地 GPU OCR 定位 + 云端 32 切片 VLM + DeepSeek S2 | **速度最快、精度最高**，支持章节物理页抽检 |
-| **[pdf-toc-cloud](https://github.com/yuanmyuanmyuan/pdf-toc-cloud)** | 轻薄本 / Mac / 无独显 | **纯云端**（零 Paddle / 零 CUDA），仅 3 个轻量依赖 | 装包几十 MB，开箱即用，支持网格定位 + 32 切片并发 |
-| **[pdf-toc-local](https://github.com/yuanmyuanmyuan/pdf-toc-local)** | 有 NVIDIA 显卡、追求极低 API 费 | 本地 GPU OCR + 本地 **PaddleOCR-VL-1.8** S1 + 异步 S2 | **省去云端视觉 Token 费**，自动双栏拆栏防串行 |
+| 版本 | 适用设备 | 适用书籍范围 | 核心技术路线 | 特点 |
+| :--- | :--- | :--- | :--- | :--- |
+| **[pdf-toc-ultra](https://github.com/yuanmyuanmyuan/pdf-toc-ultra)**（本仓库） | 有 NVIDIA 显卡（推荐 ≥ 6GB 显存） | **标准单页横排书（单册 + 多册合订本）** | 本地 GPU OCR（版心去白边+槽位学习）+ 云端 32 切片 VLM + DeepSeek S2 | **速度最快、精度最高**，支持多册自动分册与章节抽检 |
+| **[pdf-toc-cloud](https://github.com/yuanmyuanmyuan/pdf-toc-cloud)** | 轻薄本 / Mac / 无独显 | **标准单页横排单册书** | **纯云端**（零 Paddle / 零 CUDA），仅 3 个轻量依赖 | 装包几十 MB，开箱即用，多册自动拦截引导用 `ultra` |
+| **[pdf-toc-local](https://github.com/yuanmyuanmyuan/pdf-toc-local)** | 有 NVIDIA 显卡、追求极低 API 费 | **标准单页横排书（单册 + 多册合订本）** | 本地 GPU OCR + 本地 **PaddleOCR-VL-1.8** S1 + 异步 S2 | **省去云端视觉 Token 费**，支持多册与先缩窄目录范围 |
+
+---
+
+## 适用范围与入口安全门禁
+
+- **适用书籍**：标准单页**从左到右横排** PDF（扫描版或文字版教材、专著），原生兼容**单册**与**多册合订本**（版心去白边 + 3 页连续共振锁页码槽位，自动识别各册断层与 `offset`）；`--toc-range-mode` 支持 `auto`（≤24 页直通，默认）、`direct`（整段直通 S1）与 `narrow`（`toc_range.py` 先缩窄）。
+- **入口自动拦截（不硬扛、不浪费 Token）**：
+  - 超限页数（`> 3500` 页）或异常超大内嵌位图；
+  - **竖排排版书籍**（`detect_vertical_text_pdf`）；
+  - **双排宽页扫描件**（`detect_2up_spread_pdf`）；
+  - **右开或物理倒序书籍**（`detect_reading_order`）；
+  - **S1 目录页数 `> 32` 页**自动熔断中止。
+- **输出目录结构**：成品 PDF 与失败时兜底复制的原版 PDF 均放在`<输出根目录>/<书名>.pdf`；所有过程件、报告、`toc_summary.md` 及失败原因 `error.txt` 统一放入`<输出根目录>/附件/<书名>/`。
 
 ---
 
